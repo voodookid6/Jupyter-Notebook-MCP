@@ -1,0 +1,12 @@
+[project]
+name = "jupyter-notebook-mcp"
+version = "0.1.0"
+requires-python = ">=3.11"
+dependencies = ["fastmcp", "nbclient", "nbformat"]
+
+[project.scripts]
+jupyter-notebook-mcp = "jupyter_notebook_mcp.server:main"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"

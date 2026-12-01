@@ -36,6 +36,32 @@ class NotebookFileToolTests(NotebookTestCase):
             self.assertTrue(rejected.is_error)
             self.assertFalse(wrong_extension.exists())
 
+    async def test_notebook_overview_returns_cell_count_and_markdown_headings(self) -> None:
+        write_notebook(self.path, source="# Code comment")
+        description = "# **Setup** ###\n\nSetup details.\n\n## Notes"
+        async with Client(mcp) as client:
+            await call_cell(client, "add_cell", self.path, index=0, cell_type="markdown", source=description)
+            await call_cell(client, "add_cell", self.path, cell_type="raw", source="# Raw text")
+            await call_cell(
+                client, "add_cell", self.path, cell_type="markdown",
+                source="Some text.\n\n```python\n# In a code fence\n```\n\n> # Quoted heading",
+            )
+            await call_cell(
+                client, "add_cell", self.path, cell_type="markdown",
+                source="Analysis\n--------\n\n## Data [preparation](https://example.test)\n\n# Results",
+            )
+            before = self.path.read_bytes()
+            result = await client.call_tool("notebook_overview", {"path": str(self.path)})
+            self.assertEqual(result.structured_content, {
+                "cell_count": 5,
+                "headings": [
+                    {"index": 0, "level": 1, "title": "Setup"},
+                    {"index": 4, "level": 2, "title": "Analysis"},
+                ],
+                "description": description,
+            })
+            self.assertEqual(self.path.read_bytes(), before)
+
     async def test_read_by_index_and_id_with_optional_outputs(self) -> None:
         before = self.path.read_bytes()
         async with Client(mcp) as client:

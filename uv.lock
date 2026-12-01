@@ -752,6 +752,7 @@ dependencies = [
     { name = "anyio" },
     { name = "fastmcp" },
     { name = "jupyter-client" },
+    { name = "markdown-it-py" },
     { name = "nbclient" },
     { name = "nbformat" },
 ]
@@ -767,6 +768,7 @@ requires-dist = [
     { name = "anyio" },
     { name = "fastmcp" },
     { name = "jupyter-client" },
+    { name = "markdown-it-py" },
     { name = "nbclient" },
     { name = "nbformat" },
 ]

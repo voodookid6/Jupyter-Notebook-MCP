@@ -24,11 +24,13 @@ class NotebookStdioTests(NotebookTestCase):
             self.assertEqual(
                 {tool.name for tool in tools},
                 {
-                    "create_notebook", "read_cell", "read_cells", "add_cell", "edit_cell",
+                    "create_notebook", "notebook_overview", "read_cell", "read_cells", "add_cell", "edit_cell",
                     "move_cell", "remove_cell", "remove_cells", "execute_cell",
                     "execute_cells", "interrupt_kernel", "stop_kernel",
                 },
             )
+            overview = await client.call_tool("notebook_overview", {"path": str(self.path)})
+            self.assertEqual(overview.structured_content, {"cell_count": 1, "headings": [], "description": None})
             templates = await client.list_resource_templates()
             self.assertEqual(
                 [item.uri_template for item in templates], ["notebook://notebooks/{path}/cells/{cell_id}"]

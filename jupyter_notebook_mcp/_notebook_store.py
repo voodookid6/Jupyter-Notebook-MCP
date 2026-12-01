@@ -8,7 +8,7 @@ from os import fstat
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from time import sleep
-from typing import Literal, Optional, Protocol, cast
+from typing import Any, Literal, Optional, Protocol, cast
 from urllib.parse import quote
 from uuid import NAMESPACE_URL, uuid5
 from weakref import WeakValueDictionary
@@ -54,7 +54,7 @@ class CellResult:
     index: int
     cell_id: str
     cell_type: CellType
-    cell: dict[str, object]
+    cell: dict[str, Any]
     uri: str
     content_hash: str
     diff: Optional[str]

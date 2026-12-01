@@ -17,6 +17,7 @@ from .notebook_file_tools import (
     create_notebook,
     edit_cell,
     move_cell,
+    notebook_overview,
     read_cell,
     read_cells,
     remove_cell,
@@ -26,6 +27,7 @@ from .notebook_file_tools import (
 
 mcp = FastMCP("jupyter-notebook", lifespan=kernel_lifespan)
 mcp.tool(create_notebook)
+mcp.tool(notebook_overview)
 mcp.tool(read_cell)
 mcp.tool(read_cells)
 mcp.tool(add_cell)

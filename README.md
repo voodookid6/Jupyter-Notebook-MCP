@@ -8,6 +8,7 @@ Cell tools take an existing `.ipynb` path on the server.
 | Tool | Behavior |
 | --- | --- |
 | `create_notebook` | Create an empty `.ipynb` in an existing directory and return its absolute path. The filename must be unused. |
+| `notebook_overview` | Return the total cell count and the first top-level heading from each Markdown cell in notebook order. Each heading includes its zero-based cell index, level, and title. The description contains the full source of cell 0 when it is Markdown. |
 | `read_cell` | Read a cell by `index` or `cell_id`. Set `include_outputs: true` to include stored outputs. |
 | `read_cells` | Read cells in request order by `indices` or `cell_ids`. Set `include_outputs: true` to include stored outputs. |
 | `add_cell` | Insert a code, Markdown, or raw cell before `index` or `cell_id`. Omit both to append. |

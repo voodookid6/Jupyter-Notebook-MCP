@@ -2,7 +2,7 @@
 name = "jupyter-notebook-mcp"
 version = "0.1.0"
 requires-python = ">=3.11"
-dependencies = ["anyio", "fastmcp", "jupyter-client", "nbclient", "nbformat"]
+dependencies = ["anyio", "fastmcp", "jupyter-client", "markdown-it-py", "nbclient", "nbformat"]
 
 [project.scripts]
 jupyter-notebook-mcp = "jupyter_notebook_mcp.server:main"

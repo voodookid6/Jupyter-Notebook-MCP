@@ -2,6 +2,8 @@ from dataclasses import dataclass
 from difflib import unified_diff
 from typing import cast
 
+from markdown_it import MarkdownIt
+
 from ._notebook_store import (
     CellResult,
     CellTarget,
@@ -16,6 +18,8 @@ from ._notebook_store import (
 )
 
 
+_markdown = MarkdownIt("commonmark")
+
 cell_constructors = {
     "code": notebook_format.v4.new_code_cell,
     "markdown": notebook_format.v4.new_markdown_cell,
@@ -26,6 +30,20 @@ cell_constructors = {
 @dataclass(frozen=True)
 class CreatedNotebook:
     path: str
+
+
+@dataclass(frozen=True)
+class NotebookHeading:
+    index: int
+    level: int
+    title: str
+
+
+@dataclass(frozen=True)
+class NotebookOverview:
+    cell_count: int
+    headings: list[NotebookHeading]
+    description: str | None
 
 
 @dataclass(frozen=True)
@@ -53,6 +71,41 @@ async def create_notebook(path: str) -> CreatedNotebook:
         The absolute path of the created notebook.
     """
     return CreatedNotebook(str(await create_notebook_file(path)))
+
+
+async def notebook_overview(path: str) -> NotebookOverview:
+    """Return the total cell count and section headings of a Jupyter notebook.
+
+    Include the first top-level heading from each Markdown cell in notebook
+    order. Each entry includes the zero-based cell index, heading level, and
+    title. The description is the full source of cell 0 if it is Markdown,
+    otherwise null.
+
+    Args:
+        path: Path to an existing .ipynb file on the server.
+    """
+    async with open_cells(path) as (_, cells):
+        description = None
+        headings: list[NotebookHeading] = []
+        for index, cell in enumerate(cells):
+            if cell["cell_type"] != "markdown":
+                continue
+            source = cast(str, cell["source"])
+            if index == 0:
+                description = source
+            tokens = _markdown.parse(source)
+            for position, token in enumerate(tokens):
+                if token.type != "heading_open" or token.level != 0:
+                    continue
+                inline = tokens[position + 1]
+                title = "".join(
+                    " " if part.type in {"softbreak", "hardbreak"} else part.content
+                    for part in inline.children or []
+                    if part.type in {"text", "code_inline", "image", "softbreak", "hardbreak"}
+                ).strip()
+                headings.append(NotebookHeading(index, int(token.tag[1:]), title))
+                break
+        return NotebookOverview(len(cells), headings, description)
 
 
 async def read_cell(

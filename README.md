@@ -62,7 +62,9 @@ before changing the interpreter for a live notebook.
 The kernel starts in the notebook's directory. Kernels stop
 after 30 minutes of inactivity by default. Set
 `JUPYTER_NOTEBOOK_MCP_KERNEL_IDLE_TIMEOUT_SECONDS` in the server environment to
-change the timeout. `stop_kernel` discards the kernel's in-memory state.
+change the timeout. Failed idle shutdowns are retried with a delay that grows
+from one second to at most one minute. `stop_kernel` discards the kernel's
+in-memory state.
 
 Run the tests on four parallel workers with `uv run pytest -n 4`.
 Run serially with `uv run pytest`.

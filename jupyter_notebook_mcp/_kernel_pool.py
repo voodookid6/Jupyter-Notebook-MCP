@@ -20,6 +20,8 @@ from ._async_utils import wait_for_task
 
 _logger = logging.getLogger(__name__)
 _PYTHON_SETTING = "JUPYTER_NOTEBOOK_MCP_PYTHON_EXECUTABLE"
+_IDLE_SHUTDOWN_RETRY_SECONDS = 1.0
+_MAX_IDLE_SHUTDOWN_RETRY_SECONDS = 60.0
 
 
 class _KernelManager(Protocol):
@@ -191,7 +193,6 @@ class KernelPool:
             return False
         task = kernel.shutdown_task
         if task is None or task.done():
-            self._cancel_idle(kernel)
             task = asyncio.create_task(self._shutdown(path, kernel))
             kernel.shutdown_task = task
         await wait_for_task(task, logger=_logger, failure_message="Kernel cleanup failed during cancellation")
@@ -206,6 +207,7 @@ class KernelPool:
         else:
             await kernel.manager.cleanup_resources()
         del self._kernels[path]
+        self._cancel_idle(kernel)
 
     async def interrupt(self, path: Path) -> bool:
         """Interrupt the notebook's running kernel without stopping it.
@@ -227,6 +229,8 @@ class KernelPool:
         await wait_for_task(task, logger=_logger, failure_message="Kernel cleanup failed during cancellation")
 
     async def _close_kernels(self) -> None:
+        for kernel in self._kernels.values():
+            self._cancel_idle(kernel)
         results = await asyncio.gather(
             *(self.stop(path) for path in tuple(self._kernels)), return_exceptions=True,
         )
@@ -241,12 +245,18 @@ class KernelPool:
 
     async def _expire(self, path: Path, kernel: _Kernel) -> None:
         await asyncio.sleep(self._idle_timeout)
-        if self._kernels.get(path) is kernel:
-            kernel.idle_task = None
+        retry_delay = _IDLE_SHUTDOWN_RETRY_SECONDS
+        while self._kernels.get(path) is kernel:
             try:
                 await self.stop(path)
-            except Exception:
-                _logger.exception("Failed to shut down idle kernel for %s", path)
+            except (Exception, asyncio.CancelledError):
+                if kernel.idle_task is None or kernel.idle_task.cancelling():
+                    raise
+                _logger.exception("Failed to shut down idle kernel for %s. Retrying in %s seconds.", path, retry_delay)
+                await asyncio.sleep(retry_delay)
+                retry_delay = min(retry_delay * 2, _MAX_IDLE_SHUTDOWN_RETRY_SECONDS)
+            else:
+                return
 
 
 @lifespan

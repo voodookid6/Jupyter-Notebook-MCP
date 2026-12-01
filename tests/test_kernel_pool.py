@@ -136,6 +136,61 @@ class KernelCleanupTests(IsolatedAsyncioTestCase):
                         finally:
                             await pool.close()
 
+    async def test_idle_shutdown_retries_after_liveness_or_shutdown_failures(self) -> None:
+        for stage in ("liveness", "shutdown", "shutdown cancellation"):
+            with self.subTest(stage=stage):
+                shut_down = asyncio.Event()
+                self.manager.shutdown_kernel.reset_mock()
+                self.manager.is_alive.reset_mock()
+                if stage == "liveness":
+                    self.manager.is_alive.side_effect = [OSError("poll failed"), OSError("poll failed"), True]
+
+                async def shutdown(*, now: bool) -> None:
+                    if self.manager.shutdown_kernel.await_count < 3:
+                        if stage == "shutdown":
+                            raise OSError("shutdown failed")
+                        if stage == "shutdown cancellation":
+                            raise asyncio.CancelledError
+                    shut_down.set()
+
+                self.manager.shutdown_kernel.side_effect = shutdown
+                with (
+                    patch.dict("os.environ", {"JUPYTER_NOTEBOOK_MCP_KERNEL_IDLE_TIMEOUT_SECONDS": "0.01"}),
+                    patch("jupyter_notebook_mcp._kernel_pool._IDLE_SHUTDOWN_RETRY_SECONDS", 0.01),
+                    self.assertLogs("jupyter_notebook_mcp._kernel_pool", level="ERROR") as logs,
+                ):
+                    async with asyncio.TaskGroup() as tasks:
+                        pool = KernelPool(tasks)
+                        try:
+                            async with pool.use_kernel(self.path, self.notebook):
+                                pass
+                            await asyncio.wait_for(shut_down.wait(), timeout=5)
+                            self.assertFalse(await pool.stop(self.path))
+                        finally:
+                            self.manager.is_alive.side_effect = None
+                            self.manager.shutdown_kernel.side_effect = None
+                            await pool.close()
+                self.assertEqual(self.manager.is_alive.await_count, 3)
+                self.assertEqual(len(logs.records), 2)
+
+    async def test_close_cancels_a_pending_idle_shutdown_retry(self) -> None:
+        retry_scheduled = asyncio.Event()
+        self.manager.shutdown_kernel.side_effect = [OSError("shutdown failed"), None]
+        with (
+            patch.dict("os.environ", {"JUPYTER_NOTEBOOK_MCP_KERNEL_IDLE_TIMEOUT_SECONDS": "0.01"}),
+            patch("jupyter_notebook_mcp._kernel_pool._IDLE_SHUTDOWN_RETRY_SECONDS", 60.0),
+            patch("jupyter_notebook_mcp._kernel_pool._logger.exception", side_effect=lambda *args: retry_scheduled.set()),
+        ):
+            async with asyncio.timeout(5):
+                async with asyncio.TaskGroup() as tasks:
+                    pool = KernelPool(tasks)
+                    async with pool.use_kernel(self.path, self.notebook):
+                        pass
+                    await retry_scheduled.wait()
+                    await pool.close()
+                    self.assertFalse(await pool.stop(self.path))
+        self.assertEqual(self.manager.shutdown_kernel.await_count, 2)
+
     async def test_cleanup_failure_preserves_the_startup_or_execution_error(self) -> None:
         for stage in ("startup", "execution"):
             with self.subTest(stage=stage):

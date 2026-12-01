@@ -25,8 +25,9 @@ Cell tools take an existing `.ipynb` path on the server.
 | `interrupt_kernel` | Interrupt the notebook's running kernel without stopping it. Returns whether a kernel was interrupted. |
 
 Tools that return cell outputs preview up to 1,000 characters of compact output JSON
-per cell. Outputs share the budget evenly, and smaller outputs leave their unused
-share for others. A final error gets priority. `outputs_truncated` indicates that
+per cell. The final successful output gets about three quarters of the budget
+and earlier outputs share the rest. Unused space is redistributed. A final
+error gets first claim on the whole budget. `outputs_truncated` indicates that
 output was clipped or omitted from the response. Use `read_cell` with `include_outputs: true` and a larger
 `max_output_chars` to inspect more of the saved output.
 

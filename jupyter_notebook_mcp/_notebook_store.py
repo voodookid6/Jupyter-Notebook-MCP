@@ -298,6 +298,17 @@ def _output_size(output: dict[str, Any], limit: int) -> int:
     return size
 
 
+def _fit_output(
+    output: dict[str, Any], size: int, budget: int
+) -> tuple[dict[str, Any] | None, int]:
+    if size < budget:
+        return deepcopy(output), size + 1
+    preview = _output_preview(output, budget - 1)
+    if preview is None:
+        return None, 0
+    return preview, len(_output_encoder.encode(preview)) + 1
+
+
 def _limit_outputs(
     outputs: list[dict[str, Any]], max_output_chars: int
 ) -> tuple[list[dict[str, Any]], bool]:
@@ -307,30 +318,29 @@ def _limit_outputs(
     # Charge each output for a comma. The first output's unused comma covers one bracket.
     remaining = max_output_chars - 1
     sizes = [_output_size(output, remaining) for output in outputs]
-    terminal_error = len(outputs) - 1 if outputs[-1]["output_type"] == "error" else None
-    order = sorted((index for index in range(len(outputs)) if index != terminal_error), key=sizes.__getitem__)
-    if terminal_error is not None:
-        order.insert(0, terminal_error)
+    final_output, final_size = outputs[-1], sizes[-1]
+    final_budget = remaining
+    if final_output["output_type"] != "error":
+        # Reserve up to a quarter for all earlier outputs combined.
+        earlier_size = sum(size + 1 for size in sizes[:-1])
+        final_budget -= min(earlier_size, remaining // 4)
+    final_preview, final_cost = _fit_output(final_output, final_size, final_budget)
+    remaining -= final_cost
 
+    order = sorted(range(len(outputs) - 1), key=sizes.__getitem__)
     previews: list[dict[str, Any] | None] = [None] * len(outputs)
     truncated = False
     for offset, index in enumerate(order):
-        # Fit smaller outputs first so unused portions of their shares reach larger outputs.
-        slots = 1 if index == terminal_error else len(order) - offset
-        budget = remaining // slots - 1
-        output = outputs[index]
-        size = sizes[index]
-        if size <= budget:
-            previews[index] = deepcopy(output)
-            remaining -= size + 1
-        else:
-            truncated = True
-            preview = _output_preview(output, budget)
-            if preview is not None:
-                previews[index] = preview
-                remaining -= len(_output_encoder.encode(preview)) + 1
+        # Give any unused share of a smaller output to the outputs that follow.
+        budget = remaining // (len(order) - offset)
+        previews[index], cost = _fit_output(outputs[index], sizes[index], budget)
+        remaining -= cost
+        truncated |= cost != sizes[index] + 1
 
-    return [preview for preview in previews if preview is not None], truncated
+    if remaining and final_cost != final_size + 1:
+        final_preview, final_cost = _fit_output(final_output, final_size, final_cost + remaining)
+    previews[-1] = final_preview
+    return [preview for preview in previews if preview is not None], truncated or final_cost != final_size + 1
 
 
 def cell_result(

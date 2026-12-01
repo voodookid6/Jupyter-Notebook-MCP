@@ -302,6 +302,15 @@ class NotebookFileToolTests(NotebookTestCase):
             self.assertEqual(batch.structured_content, {"result": [asdict(preview)]})
             self.assertEqual(self.path.read_bytes(), before)
 
+            notebook["cells"][0]["outputs"].reverse()
+            self.path.write_text(json.dumps(notebook), encoding="utf-8")
+            preview = await call_cell(client, "read_cell", self.path, index=0, include_outputs=True)
+            self.assertTrue(preview.outputs_truncated)
+            large, small = preview.cell["outputs"]
+            self.assertEqual(small["text"], "first stream\n")
+            self.assertTrue(output.startswith(large["text"]))
+            self.assertGreater(len(json.dumps(large, separators=(",", ":"))), DEFAULT_MAX_OUTPUT_CHARS * 3 // 4)
+
     async def test_output_preview_prioritizes_the_final_error(self) -> None:
         stream_text = "x" * (2 * DEFAULT_MAX_OUTPUT_CHARS)
         error = {

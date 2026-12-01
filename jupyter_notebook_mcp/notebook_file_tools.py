@@ -371,6 +371,47 @@ async def edit_cell(
         return cell_result(notebook_path, position, cell, diff=diff)
 
 
+async def clear_output(
+    path: str,
+    content_hash: str,
+    index: int | None = None,
+    cell_id: str | None = None,
+) -> CellResult:
+    """Clear one code cell's saved outputs and return the updated cell.
+
+    Args:
+        path: Path to an existing .ipynb file on the server.
+        content_hash: Current hash of the cell source.
+        index: Zero-based position of the cell. Provide this or cell_id.
+        cell_id: ID of the cell. Provide this or index.
+    """
+    cleared = await clear_outputs(path, [CellTarget(content_hash, index=index, cell_id=cell_id)])
+    return cleared[0]
+
+
+async def clear_outputs(path: str, targets: list[CellTarget]) -> list[CellResult]:
+    """Clear saved outputs from multiple code cells in one save.
+
+    Each target needs an index or cell ID and its current content hash.
+    All targets are validated before any outputs are cleared. The updated
+    cells are returned in request order.
+
+    Args:
+        path: Path to an existing .ipynb file on the server.
+        targets: Nonempty list of distinct code cells and their source hashes.
+    """
+    async with open_cells(path, write=True) as (notebook_path, cells):
+        selected = checked_cells(cells, targets)
+        if any(cell["cell_type"] != "code" for cell in selected.values()):
+            raise ValueError("Only code cell outputs can be cleared")
+        for cell in selected.values():
+            cell["outputs"] = []
+        return [
+            cell_result(notebook_path, index, cell, include_outputs=True)
+            for index, cell in selected.items()
+        ]
+
+
 async def move_cell(
     path: str,
     content_hash: str,

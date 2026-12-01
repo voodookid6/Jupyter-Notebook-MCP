@@ -25,7 +25,7 @@ class NotebookStdioTests(NotebookTestCase):
                 {tool.name for tool in tools},
                 {
                     "create_notebook", "notebook_overview", "read_cell", "read_cells", "search_cells", "add_cell", "edit_cell",
-                    "move_cell", "remove_cell", "remove_cells", "execute_cell",
+                    "clear_output", "clear_outputs", "move_cell", "remove_cell", "remove_cells", "execute_cell",
                     "execute_cells", "interrupt_kernel", "stop_kernel",
                 },
             )

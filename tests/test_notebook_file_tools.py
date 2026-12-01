@@ -462,6 +462,58 @@ class NotebookFileToolTests(NotebookTestCase):
         self.assertIs(caught.exception, execution_error)
         self.assertEqual(execution_error.__notes__, ["Could not save notebook: save failed"])
 
+    async def test_clear_output_requires_a_current_hash_and_preserves_other_cell_data(self) -> None:
+        async with Client(mcp) as client:
+            original = await call_cell(client, "read_cell", self.path, index=0, include_outputs=True)
+            self.assertTrue(original.cell["outputs"])
+            before = self.path.read_bytes()
+            args = {"path": str(self.path), "cell_id": original.cell_id}
+            stale = await client.call_tool(
+                "clear_output", {**args, "content_hash": "stale"}, raise_on_error=False,
+            )
+            self.assertTrue(stale.is_error)
+            self.assertEqual(self.path.read_bytes(), before)
+
+            cleared = await call_cell(client, "clear_output", self.path, cell_id=original.cell_id, content_hash=original.content_hash)
+            saved = await call_cell(client, "read_cell", self.path, index=0, include_outputs=True)
+            self.assertEqual(cleared, saved)
+            self.assertEqual(saved.cell, {**original.cell, "outputs": []})
+            self.assertEqual(saved.content_hash, original.content_hash)
+
+    async def test_clear_outputs_validates_the_batch_and_returns_cells_in_request_order(self) -> None:
+        async with Client(mcp) as client:
+            first = await call_cell(client, "read_cell", self.path, index=0)
+            markdown = await call_cell(client, "add_cell", self.path, source="# Notes", cell_type="markdown")
+            last = await call_cell(client, "add_cell", self.path, source="print(2)")
+            notebook = json.loads(self.path.read_bytes())
+            notebook["cells"][last.index]["outputs"] = notebook["cells"][first.index]["outputs"]
+            self.path.write_text(json.dumps(notebook), encoding="utf-8")
+
+            first_target = {"index": first.index, "content_hash": first.content_hash}
+            last_target = {"cell_id": last.cell_id, "content_hash": last.content_hash}
+            path = {"path": str(self.path)}
+            before = self.path.read_bytes()
+            for invalid in (
+                {**last_target, "content_hash": "stale"},
+                {"index": markdown.index, "content_hash": markdown.content_hash},
+                {"cell_id": first.cell_id, "content_hash": first.content_hash},
+            ):
+                with self.subTest(invalid=invalid):
+                    rejected = await client.call_tool(
+                        "clear_outputs", {**path, "targets": [first_target, invalid]}, raise_on_error=False,
+                    )
+                    self.assertTrue(rejected.is_error)
+                    self.assertEqual(self.path.read_bytes(), before)
+
+            result = await client.call_tool("clear_outputs", {**path, "targets": [last_target, first_target]})
+            saved = [
+                await call_cell(client, "read_cell", self.path, index=position, include_outputs=True)
+                for position in (last.index, first.index)
+            ]
+            self.assertEqual(result.structured_content, {"result": [asdict(cell) for cell in saved]})
+            self.assertEqual([cell.cell["outputs"] for cell in saved], [[], []])
+            self.assertEqual((await call_cell(client, "read_cell", self.path, index=markdown.index)).cell, markdown.cell)
+
     async def test_remove_requires_a_current_hash_and_persists_by_id_and_index(self) -> None:
         async with Client(mcp) as client:
             original = await call_cell(client, "read_cell", self.path, index=0)

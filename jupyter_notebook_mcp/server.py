@@ -14,6 +14,8 @@ from .notebook_cell_executions import (
 )
 from .notebook_file_tools import (
     add_cell,
+    clear_output,
+    clear_outputs,
     create_notebook,
     edit_cell,
     move_cell,
@@ -34,6 +36,8 @@ mcp.tool(read_cells)
 mcp.tool(search_cells)
 mcp.tool(add_cell)
 mcp.tool(edit_cell)
+mcp.tool(clear_output)
+mcp.tool(clear_outputs)
 mcp.tool(move_cell)
 mcp.tool(remove_cell)
 mcp.tool(remove_cells)

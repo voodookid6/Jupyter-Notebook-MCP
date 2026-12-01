@@ -64,4 +64,7 @@ after 30 minutes of inactivity by default. Set
 `JUPYTER_NOTEBOOK_MCP_KERNEL_IDLE_TIMEOUT_SECONDS` in the server environment to
 change the timeout. `stop_kernel` discards the kernel's in-memory state.
 
-Run the tests with `uv run python -m unittest discover -s tests`.
+Run the tests on four parallel workers with `uv run pytest -n 4`.
+Run serially with `uv run pytest`.
+On Windows, each run gets a separate temporary directory under `.pytest-tmp/`.
+Use `--basetemp` to choose a different location.

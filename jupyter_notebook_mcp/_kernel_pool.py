@@ -85,6 +85,7 @@ class _NotebookClient(NotebookClient):
             notebook,
             km=manager,
             force_raise_errors=True,
+            raise_on_iopub_timeout=True,
             record_timing=False,
             on_cell_execute=self._clear_replaced_displays,
         )

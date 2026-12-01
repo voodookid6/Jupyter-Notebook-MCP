@@ -4,6 +4,7 @@ from os import environ, name
 from pathlib import Path
 from sys import executable
 from sysconfig import get_path
+from typing import Any
 from unittest.mock import patch
 from venv import EnvBuilder
 
@@ -188,6 +189,43 @@ class NotebookExecutionTests(NotebookTestCase):
                         self.assertEqual(saved.cell["outputs"][0]["text"], "quick\n")
                     stopped = await client.call_tool("stop_kernel", path_arg)
                     self.assertEqual(stopped.structured_content, {"stopped": False})
+
+    async def test_iopub_timeout_after_execute_reply_stops_batch_and_preserves_partial_output(self) -> None:
+        write_notebook(self.path, source="print('partial', flush=True)")
+        process_message = NotebookClient.process_message
+
+        def drop_idle(
+            client: NotebookClient, message: dict[str, Any], cell: NotebookNode, cell_index: int,
+        ) -> NotebookNode | None:
+            if cell_index == 0 and message["msg_type"] == "status" and message["content"]["execution_state"] == "idle":
+                return None
+            return process_message(client, message, cell, cell_index)
+
+        async with Client(mcp) as client:
+            first = await call_cell(client, "read_cell", self.path, index=0)
+            later = await call_cell(client, "add_cell", self.path, source="print('later')")
+            args = {
+                "path": str(self.path),
+                "targets": [
+                    {"cell_id": cell.cell_id, "content_hash": cell.content_hash}
+                    for cell in (first, later)
+                ],
+                "continue_on_error": True,
+            }
+            with patch.object(NotebookClient, "process_message", new=drop_idle):
+                result = await client.call_tool("execute_cells", args, raise_on_error=False)
+
+            self.assertTrue(result.is_error)
+            [error] = result.content
+            assert isinstance(error, TextContent)
+            self.assertIn("Timeout waiting for IOPub output", error.text)
+            partial = await call_cell(client, "read_cell", self.path, index=0, include_outputs=True)
+            self.assertEqual(partial.cell["outputs"][0]["text"], "partial\n")
+            untouched = await call_cell(client, "read_cell", self.path, cell_id=later.cell_id, include_outputs=True)
+            self.assertEqual(untouched.cell["outputs"], [])
+            self.assertIsNone(untouched.cell["execution_count"])
+            stopped = await client.call_tool("stop_kernel", {"path": str(self.path)})
+            self.assertEqual(stopped.structured_content, {"stopped": False})
 
     async def test_idle_kernel_expires(self) -> None:
         write_notebook(self.path, source="print('fresh' if 'used' not in globals() else 'reused'); used = True")

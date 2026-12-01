@@ -46,7 +46,8 @@ changed or the file was removed, read the latest notebook before retrying. A sav
 preserves the timestamp or occurs between the check and replacement can still be missed.
 
 Execution starts a kernel on demand and reuses it for the same notebook.
-Each cell gets a 60-second execution timeout by default. A timeout stops the kernel
+Each cell gets a 60-second execution timeout by default. A timeout waiting for
+the execution reply or for the IOPub output stream to finish stops the kernel
 and saves any outputs collected before the timeout.
 `fresh_kernel` is true when a call starts a kernel. For `execute_cells`, that flag
 appears on the first result only. `skipped` is true for blank code cells and code cells

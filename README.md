@@ -11,6 +11,7 @@ Cell tools take an existing `.ipynb` path on the server.
 | `notebook_overview` | Return the total cell count and the first top-level heading from each Markdown cell in notebook order. Each heading includes its zero-based cell index, level, and title. The description contains the full source of cell 0 when it is Markdown. |
 | `read_cell` | Read a cell by `index` or `cell_id`. Set `include_outputs: true` to include stored outputs. |
 | `read_cells` | Read cells in request order by `indices` or `cell_ids`. Set `include_outputs: true` to include stored outputs. |
+| `search_cells` | Find matches by line. Search is literal and case-insensitive by default. Set `regex: true` for Python regular expressions or `case_sensitive: true` to match case. Returns cell indices and IDs, matching lines, and their locations. Optionally restrict the search with `indices` or `cell_ids`. Set `search_outputs: true` to include saved textual outputs. Defaults to 20 matches and caps `limit` at 100. |
 | `add_cell` | Insert a code, Markdown, or raw cell before `index` or `cell_id`. Omit both to append. |
 | `edit_cell` | Replace the source of a cell selected by `index` or `cell_id`. Requires `content_hash`. Returns a `diff`. |
 | `move_cell` | Move a cell selected by `index` or `cell_id` to `new_index`. Requires `content_hash`. Returns old and new indices. |

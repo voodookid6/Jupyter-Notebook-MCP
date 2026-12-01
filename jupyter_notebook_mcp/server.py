@@ -22,6 +22,7 @@ from .notebook_file_tools import (
     read_cells,
     remove_cell,
     remove_cells,
+    search_cells,
 )
 
 
@@ -30,6 +31,7 @@ mcp.tool(create_notebook)
 mcp.tool(notebook_overview)
 mcp.tool(read_cell)
 mcp.tool(read_cells)
+mcp.tool(search_cells)
 mcp.tool(add_cell)
 mcp.tool(edit_cell)
 mcp.tool(move_cell)

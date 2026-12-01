@@ -62,6 +62,117 @@ class NotebookFileToolTests(NotebookTestCase):
             })
             self.assertEqual(self.path.read_bytes(), before)
 
+    async def test_search_cells_returns_literal_line_matches_and_can_include_outputs(self) -> None:
+        write_notebook(self.path, source="skip\nA.B in source\naxb is a different string", output="a.b in stream\n")
+        notebook = json.loads(self.path.read_bytes())
+        notebook["cells"][0]["outputs"].extend([
+            {
+                "output_type": "display_data",
+                "data": {"text/plain": ["first line\n", "a.b in display\n"], "image/png": "a.b"},
+                "metadata": {},
+            },
+            {
+                "output_type": "error", "ename": "ValueError", "evalue": "bad a.b value",
+                "traceback": ["first frame", "a.b in traceback"],
+            },
+        ])
+        self.path.write_text(json.dumps(notebook), encoding="utf-8")
+        async with Client(mcp) as client:
+            markdown = await call_cell(client, "add_cell", self.path, cell_type="markdown", source="## a.b")
+            before = self.path.read_bytes()
+            args = {"path": str(self.path), "query": "a.b"}
+            source_match = {
+                "index": 0, "cell_id": "existing", "line_number": 2, "line": "A.B in source",
+                "output_index": None, "line_truncated": False,
+            }
+            heading_match = {
+                **source_match, "index": 1, "cell_id": markdown.cell_id, "line_number": 1, "line": "## a.b",
+            }
+            sources = await client.call_tool("search_cells", args)
+            self.assertEqual(sources.structured_content, {"matches": [source_match, heading_match], "truncated": False})
+            both = await client.call_tool("search_cells", {**args, "search_outputs": True})
+            self.assertEqual(both.structured_content, {
+                "matches": [
+                    source_match,
+                    {**source_match, "output_index": 0, "line_number": 1, "line": "a.b in stream"},
+                    {**source_match, "output_index": 1, "line_number": 2, "line": "a.b in display"},
+                    {**source_match, "output_index": 2, "line_number": 1, "line": "ValueError: bad a.b value"},
+                    {**source_match, "output_index": 2, "line_number": 3, "line": "a.b in traceback"},
+                    heading_match,
+                ],
+                "truncated": False,
+            })
+            self.assertEqual(self.path.read_bytes(), before)
+
+    async def test_search_cells_supports_regex_and_case_sensitivity(self) -> None:
+        write_notebook(self.path, source="cat-12\nCAT-34\ncat-word\ncat-[0-9]+")
+        async with Client(mcp) as client:
+            path = str(self.path)
+            args = {"path": path, "query": r"^cat-[0-9]+$"}
+            literal = await client.call_tool("search_cells", args)
+            self.assertEqual(literal.structured_content, {"matches": [], "truncated": False})
+
+            for options, expected_lines in (
+                ({"query": args["query"], "regex": True}, [1, 2]),
+                ({"query": args["query"], "regex": True, "case_sensitive": True}, [1]),
+                ({"query": "CAT", "case_sensitive": True}, [2]),
+                ({"query": "["}, [4]),
+            ):
+                with self.subTest(options=options):
+                    result = await client.call_tool("search_cells", {"path": path, **options})
+                    assert result.structured_content is not None
+                    self.assertEqual([match["line_number"] for match in result.structured_content["matches"]], expected_lines)
+
+            invalid = await client.call_tool(
+                "search_cells", {"path": path, "query": "[", "regex": True}, raise_on_error=False,
+            )
+            self.assertTrue(invalid.is_error)
+            [error] = invalid.content
+            assert isinstance(error, TextContent)
+            self.assertIn("Invalid regular expression", error.text)
+
+    async def test_search_cells_can_search_a_subset_by_index_or_id(self) -> None:
+        write_notebook(self.path, source="needle in first cell")
+        async with Client(mcp) as client:
+            middle = await call_cell(client, "add_cell", self.path, source="needle in middle cell")
+            last = await call_cell(client, "add_cell", self.path, source="needle in last cell")
+            args = {"path": str(self.path), "query": "needle", "limit": 2}
+            by_index = await client.call_tool("search_cells", {**args, "indices": [2, 1, 2]})
+            by_id = await client.call_tool("search_cells", {**args, "cell_ids": [last.cell_id, middle.cell_id]})
+            self.assertEqual(by_index.structured_content, by_id.structured_content)
+            assert by_index.structured_content is not None
+            self.assertEqual([match["index"] for match in by_index.structured_content["matches"]], [1, 2])
+            self.assertFalse(by_index.structured_content["truncated"])
+
+            empty = await client.call_tool("search_cells", {**args, "indices": []})
+            self.assertEqual(empty.structured_content, {"matches": [], "truncated": False})
+
+            for invalid in ({"indices": [0, 3]}, {"cell_ids": ["missing"]}, {"indices": [], "cell_ids": []}):
+                with self.subTest(invalid=invalid):
+                    rejected = await client.call_tool("search_cells", {**args, **invalid}, raise_on_error=False)
+                    self.assertTrue(rejected.is_error)
+
+    async def test_search_cells_bounds_match_count_and_long_lines(self) -> None:
+        write_notebook(self.path, source=f"{'x' * 800}needle{'y' * 800}\nneedle")
+        async with Client(mcp) as client:
+            args = {"path": str(self.path), "query": "needle"}
+            result = await client.call_tool("search_cells", {**args, "limit": 1})
+            assert result.structured_content is not None
+            self.assertTrue(result.structured_content["truncated"])
+            [match] = result.structured_content["matches"]
+            self.assertTrue(match["line_truncated"])
+            self.assertLessEqual(len(match["line"]), 500)
+            self.assertIn("needle", match["line"])
+
+            exact = await client.call_tool("search_cells", {**args, "limit": 2})
+            assert exact.structured_content is not None
+            self.assertEqual(len(exact.structured_content["matches"]), 2)
+            self.assertFalse(exact.structured_content["truncated"])
+            for invalid in ({"query": ""}, {"limit": 0}, {"limit": 101}):
+                with self.subTest(invalid=invalid):
+                    rejected = await client.call_tool("search_cells", {**args, **invalid}, raise_on_error=False)
+                    self.assertTrue(rejected.is_error)
+
     async def test_read_by_index_and_id_with_optional_outputs(self) -> None:
         before = self.path.read_bytes()
         async with Client(mcp) as client:

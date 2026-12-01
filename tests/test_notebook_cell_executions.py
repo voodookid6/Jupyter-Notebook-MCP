@@ -258,14 +258,16 @@ class NotebookExecutionTests(NotebookTestCase):
             first = await client.call_tool(
                 "execute_cell", {**path_arg, "index": 0, "content_hash": empty.content_hash},
             )
-            populated = await call_cell(client, "add_cell", self.path, source="print('already started')")
+            populated = await call_cell(client, "add_cell", self.path, source="pass")
             second = await client.call_tool(
                 "execute_cell", {**path_arg, "cell_id": populated.cell_id, "content_hash": populated.content_hash},
             )
             assert first.structured_content is not None and second.structured_content is not None
             self.assertIs(first.structured_content["fresh_kernel"], True)
             self.assertIs(second.structured_content["fresh_kernel"], False)
-            self.assertEqual(second.structured_content["cell"]["outputs"][0]["text"], "already started\n")
+            self.assertIs(first.structured_content["skipped"], True)
+            self.assertIs(second.structured_content["skipped"], False)
+            self.assertEqual(second.structured_content["cell"]["outputs"], [])
 
     async def test_live_display_updates_follow_a_cell_across_calls(self) -> None:
         write_notebook(self.path, source="from IPython.display import display\nhandle = display('before', display_id=True)")
@@ -421,6 +423,8 @@ class NotebookExecutionTests(NotebookTestCase):
             })
             assert executed.structured_content is not None
             skipped_result, executed_result = executed.structured_content["result"]
+            self.assertIs(skipped_result["skipped"], True)
+            self.assertIs(executed_result["skipped"], False)
             self.assertEqual(skipped_result["cell"]["outputs"], skipped["outputs"])
             self.assertEqual(executed_result["cell"]["outputs"][0]["text"], "ran\n")
 

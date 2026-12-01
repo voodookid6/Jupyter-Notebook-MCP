@@ -23,6 +23,7 @@ _DEFAULT_TIMEOUT_SECONDS = 60
 @dataclass(frozen=True)
 class ExecutedCell(CellResult):
     fresh_kernel: bool
+    skipped: bool = False
 
 
 @dataclass(frozen=True)
@@ -60,7 +61,8 @@ async def execute_cell(
 
     Returns:
         The cell with an output preview and source hash. `fresh_kernel` is true
-        if this call started the kernel. Use read_cell to inspect more saved output.
+        if this call started the kernel. `skipped` is true if the cell did not run.
+        Use read_cell to inspect more saved output.
     """
     target = CellTarget(content_hash, index=index, cell_id=cell_id)
     executed = [
@@ -96,7 +98,7 @@ async def execute_cells(
     Returns:
         One result per processed target, in request order, with an output preview
         and source hash. If the batch started the kernel, only the first result
-        has `fresh_kernel` set to true.
+        has `fresh_kernel` set to true. `skipped` marks cells that did not run.
     """
     if timeout <= 0:
         raise ValueError("Cell timeout must be a positive number of seconds")
@@ -110,16 +112,13 @@ async def execute_cells(
                 executed = await client.async_execute_cell(cell, index)
                 outputs = cast(list[NotebookNode] | None, executed.get("outputs"))
                 # NBClient replaces outputs only when the cell runs.
-                failed = bool(
-                    outputs
-                    and outputs is not previous_outputs
-                    and outputs[-1]["output_type"] == "error"
-                )
+                skipped = outputs is previous_outputs
+                failed = bool(not skipped and outputs and outputs[-1]["output_type"] == "error")
                 result = cell_result(notebook_path, index, executed, include_outputs=True)
                 yield ExecutedCell(
                     result.index, result.cell_id, result.cell_type, result.cell,
                     result.uri, result.content_hash, None, started and offset == 0,
-                    outputs_truncated=result.outputs_truncated,
+                    skipped=skipped, outputs_truncated=result.outputs_truncated,
                 )
                 if failed and not continue_on_error:
                     break

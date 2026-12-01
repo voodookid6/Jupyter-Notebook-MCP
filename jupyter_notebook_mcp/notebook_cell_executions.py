@@ -24,6 +24,7 @@ _DEFAULT_TIMEOUT_SECONDS = 60
 class ExecutedCell(CellResult):
     fresh_kernel: bool
     skipped: bool = False
+    failed: bool = False
 
 
 @dataclass(frozen=True)
@@ -122,7 +123,7 @@ async def execute_cells(
                 yield ExecutedCell(
                     result.index, result.cell_id, result.cell_type, result.cell,
                     result.uri, result.content_hash, None, started and offset == 0,
-                    skipped=skipped, outputs_truncated=result.outputs_truncated,
+                    skipped=skipped, outputs_truncated=result.outputs_truncated, failed=failed
                 )
                 if failed and not continue_on_error:
                     break

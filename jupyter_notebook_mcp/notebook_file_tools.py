@@ -141,7 +141,7 @@ async def read_cell(
         position = cell_index(cells, index, cell_id)
         return cell_result(
             notebook_path, position, cells[position],
-            include_outputs=include_outputs, max_output_chars=max_output_chars,
+            include_outputs=include_outputs, max_output_chars=max_output_chars
         )
 
 

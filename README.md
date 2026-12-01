@@ -14,8 +14,8 @@ Cell tools take an existing `.ipynb` path on the server.
 | `search_cells` | Find matches by line. Search is literal and case-insensitive by default. Set `regex: true` for Python regular expressions or `case_sensitive: true` to match case. Returns cell indices and IDs, matching lines, and their locations. Optionally restrict the search with `indices` or `cell_ids`. Set `search_outputs: true` to include saved textual outputs. Defaults to 20 matches and caps `limit` at 100. |
 | `add_cell` | Insert a code, Markdown, or raw cell before `index` or `cell_id`. Omit both to append. |
 | `edit_cell` | Replace the source of a cell selected by `index` or `cell_id`. Requires `content_hash`. Returns a `diff`. |
-| `clear_output` | Clear one code cell's saved outputs by `index` or `cell_id`. Requires its current `content_hash`. |
-| `clear_outputs` | Clear saved outputs from multiple code cells in one save. Each item in `targets` needs an `index` or `cell_id` and a matching `content_hash`. |
+| `clear_output` | Clear one code cell's saved outputs and execution count by `index` or `cell_id`. Requires its current `content_hash`. |
+| `clear_outputs` | Clear saved outputs and execution counts from multiple code cells in one save. Each item in `targets` needs an `index` or `cell_id` and a matching `content_hash`. |
 | `move_cell` | Move a cell selected by `index` or `cell_id` to `new_index`. Requires `content_hash`. Returns old and new indices. |
 | `remove_cell` | Delete a cell selected by `index` or `cell_id`. Requires `content_hash` and returns the cell's former index and ID. |
 | `remove_cells` | Delete a batch in one save. Each item in `targets` needs an `index` or `cell_id` and a matching `content_hash`. A failed check cancels the batch. |

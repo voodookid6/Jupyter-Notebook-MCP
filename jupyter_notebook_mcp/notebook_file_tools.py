@@ -377,7 +377,7 @@ async def clear_output(
     index: int | None = None,
     cell_id: str | None = None,
 ) -> CellResult:
-    """Clear one code cell's saved outputs and return the updated cell.
+    """Clear one code cell's saved outputs and reset its execution count.
 
     Args:
         path: Path to an existing .ipynb file on the server.
@@ -390,7 +390,7 @@ async def clear_output(
 
 
 async def clear_outputs(path: str, targets: list[CellTarget]) -> list[CellResult]:
-    """Clear saved outputs from multiple code cells in one save.
+    """Clear saved outputs and reset execution counts for multiple code cells.
 
     Each target needs an index or cell ID and its current content hash.
     All targets are validated before any outputs are cleared. The updated
@@ -406,6 +406,7 @@ async def clear_outputs(path: str, targets: list[CellTarget]) -> list[CellResult
             raise ValueError("Only code cell outputs can be cleared")
         for cell in selected.values():
             cell["outputs"] = []
+            cell["execution_count"] = None
         return [
             cell_result(notebook_path, index, cell, include_outputs=True)
             for index, cell in selected.items()

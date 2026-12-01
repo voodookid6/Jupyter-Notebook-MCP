@@ -477,7 +477,7 @@ class NotebookFileToolTests(NotebookTestCase):
             cleared = await call_cell(client, "clear_output", self.path, cell_id=original.cell_id, content_hash=original.content_hash)
             saved = await call_cell(client, "read_cell", self.path, index=0, include_outputs=True)
             self.assertEqual(cleared, saved)
-            self.assertEqual(saved.cell, {**original.cell, "outputs": []})
+            self.assertEqual(saved.cell, {**original.cell, "outputs": [], "execution_count": None})
             self.assertEqual(saved.content_hash, original.content_hash)
 
     async def test_clear_outputs_validates_the_batch_and_returns_cells_in_request_order(self) -> None:
@@ -487,6 +487,7 @@ class NotebookFileToolTests(NotebookTestCase):
             last = await call_cell(client, "add_cell", self.path, source="print(2)")
             notebook = json.loads(self.path.read_bytes())
             notebook["cells"][last.index]["outputs"] = notebook["cells"][first.index]["outputs"]
+            notebook["cells"][last.index]["execution_count"] = 7
             self.path.write_text(json.dumps(notebook), encoding="utf-8")
 
             first_target = {"index": first.index, "content_hash": first.content_hash}
@@ -512,6 +513,7 @@ class NotebookFileToolTests(NotebookTestCase):
             ]
             self.assertEqual(result.structured_content, {"result": [asdict(cell) for cell in saved]})
             self.assertEqual([cell.cell["outputs"] for cell in saved], [[], []])
+            self.assertEqual([cell.cell["execution_count"] for cell in saved], [None, None])
             self.assertEqual((await call_cell(client, "read_cell", self.path, index=markdown.index)).cell, markdown.cell)
 
     async def test_remove_requires_a_current_hash_and_persists_by_id_and_index(self) -> None:

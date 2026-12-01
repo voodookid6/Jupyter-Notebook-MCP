@@ -19,8 +19,8 @@ Cell tools take an existing `.ipynb` path on the server.
 | `move_cell` | Move a cell selected by `index` or `cell_id` to its final zero-based `new_index`, from 0 through the cell count minus 1. Requires `content_hash`. Returns old and new indices. |
 | `remove_cell` | Delete a cell selected by `index` or `cell_id`. Requires `content_hash` and returns the cell's former index and ID. |
 | `remove_cells` | Delete a batch in one save. Each item in `targets` needs an `index` or `cell_id` and a matching `content_hash`. A failed check cancels the batch. |
-| `execute_cell` | Execute a code cell by `index` or `cell_id`. Requires `content_hash` and accepts `timeout` in seconds. Returns the saved outputs and `fresh_kernel`. |
-| `execute_cells` | Execute a batch in request order on one kernel. Each item in `targets` needs an `index` or `cell_id` and a matching `content_hash`. One `timeout` applies to each cell. Saves the notebook once when execution ends, including after a failure, and returns outputs and `fresh_kernel` for processed cells. Stops when the kernel reports a cell error unless `continue_on_error` is true. |
+| `execute_cell` | Execute a code cell by `index` or `cell_id`. Requires `content_hash` and accepts `timeout` in seconds. Returns an output preview and execution status. |
+| `execute_cells` | Execute a batch in request order on one kernel. Each item in `targets` needs an `index` or `cell_id` and a matching `content_hash`. One `timeout` applies to each cell. Saves the notebook once when execution ends and returns a result for each processed cell. Stops when the kernel reports a cell error unless `continue_on_error` is true. |
 | `stop_kernel` | Stop the notebook's kernel. Returns whether a kernel was stopped. |
 | `interrupt_kernel` | Interrupt the notebook's running kernel without stopping it. Returns whether a kernel was interrupted. |
 
@@ -31,10 +31,14 @@ error gets first claim on the whole budget. `outputs_truncated` indicates that
 output was clipped or omitted from the response. Use `read_cell` with `include_outputs: true` and a larger
 `max_output_chars` to inspect more of the saved output.
 
-Indices are zero-based. Read, add, and edit results include the cell, its index, its ID, its type, a
-22-character `content_hash`, and an MCP resource URI. Edit results additionally include a `diff` of old vs new source. The `notebook://notebooks/{path}/cells/{cell_id}`
-resource template takes a percent-encoded notebook path and a cell ID. Use the
-returned URI to read a cell with `resources/read`.
+Indices are zero-based. Read results include the cell data, index, ID, type,
+22-character `content_hash`, and MCP resource URI. Use the returned URI to
+read the cell with `resources/read`.
+
+Add, edit, and clear results return the cell index, ID, and source hash.
+Edit results also return the source `diff`. Execution results return the
+cell index, ID, and top-level `outputs` preview, along with
+`outputs_truncated`, `fresh_kernel`, `skipped`, and `failed`.
 
 Pass the `content_hash` for the cell source you intend to edit, remove, execute, or clear outputs from. Any MCP
 client can use it while it matches the current source on disk. The hash stays

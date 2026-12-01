@@ -54,6 +54,6 @@ class NotebookStdioTests(NotebookTestCase):
             )
             assert executed.structured_content is not None
             self.assertIs(executed.structured_content["fresh_kernel"], True)
-            self.assertEqual(executed.structured_content["cell"]["outputs"][0]["text"], "1\n")
+            self.assertEqual(executed.structured_content["outputs"][0]["text"], "1\n")
             stopped = await client.call_tool("stop_kernel", {"path": str(self.path)})
             self.assertEqual(stopped.structured_content, {"stopped": True})

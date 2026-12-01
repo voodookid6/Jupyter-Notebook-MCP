@@ -4,7 +4,7 @@ from base64 import urlsafe_b64encode
 from collections.abc import AsyncGenerator, Sequence
 from contextlib import asynccontextmanager
 from copy import deepcopy
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from hashlib import blake2s
 from json import JSONEncoder
 from os import fstat
@@ -12,7 +12,7 @@ from pathlib import Path
 from shutil import copymode
 from tempfile import NamedTemporaryFile
 from time import sleep
-from typing import Any, Literal, Optional, Protocol, cast
+from typing import Any, Literal, Protocol, cast
 from urllib.parse import quote
 from uuid import NAMESPACE_URL, uuid5
 from weakref import WeakValueDictionary
@@ -58,15 +58,22 @@ _output_encoder = JSONEncoder(ensure_ascii=False, separators=(",", ":"))
 
 
 @dataclass(frozen=True)
-class CellResult:
+class CellReference:
     index: int
     cell_id: str
+
+
+@dataclass(frozen=True)
+class CellVersion(CellReference):
+    content_hash: str
+
+
+@dataclass(frozen=True)
+class ReadCellResult(CellVersion):
     cell_type: CellType
     cell: dict[str, Any]
     uri: str
-    content_hash: str
-    diff: Optional[str]
-    outputs_truncated: bool = field(default=False, kw_only=True)
+    outputs_truncated: bool = False
 
 
 @dataclass(frozen=True)
@@ -347,29 +354,37 @@ def _limit_outputs(
     return [preview for preview in previews if preview is not None], truncated or final_cost != final_size + 1
 
 
-def cell_result(
+def cell_version(index: int, cell: NotebookNode) -> CellVersion:
+    return CellVersion(index, cast(str, cell["id"]), _content_hash(cell))
+
+
+def cell_output_preview(
+    cell: NotebookNode, max_output_chars: int = DEFAULT_MAX_OUTPUT_CHARS
+) -> tuple[list[dict[str, Any]], bool]:
+    outputs = cast(list[dict[str, Any]], cell.get("outputs", []))
+    return _limit_outputs(outputs, max_output_chars)
+
+
+def read_cell_result(
     path: Path,
     index: int,
     cell: NotebookNode,
     *,
     include_outputs: bool = False,
     max_output_chars: int = DEFAULT_MAX_OUTPUT_CHARS,
-    diff: Optional[str] = None,
-) -> CellResult:
-    cell_id = cast(str, cell["id"])
-    cell_type = cast(CellType, cell["cell_type"])
-    data = cast(dict[str, object], cell)
+) -> ReadCellResult:
+    version = cell_version(index, cell)
+    data = cast(dict[str, Any], cell).copy()
     outputs_truncated = False
     if "outputs" in data:
-        data = data.copy()
         if include_outputs:
-            outputs = cast(list[dict[str, Any]], data["outputs"])
-            data["outputs"], outputs_truncated = _limit_outputs(outputs, max_output_chars)
+            data["outputs"], outputs_truncated = cell_output_preview(cell, max_output_chars)
         else:
             del data["outputs"]
-    uri = CELL_URI_TEMPLATE.format(path=quote(str(path), safe=""), cell_id=quote(cell_id, safe=""))
-    return CellResult(index, cell_id, cell_type, data, uri, _content_hash(cell), diff, outputs_truncated=outputs_truncated)
-
+    uri = CELL_URI_TEMPLATE.format(path=quote(str(path), safe=""), cell_id=quote(version.cell_id, safe=""))
+    return ReadCellResult(
+        index, version.cell_id, version.content_hash, cast(CellType, cell["cell_type"]), data, uri, outputs_truncated,
+    )
 
 async def create_notebook_file(path: str) -> Path:
     requested_path = Path(path)

@@ -1,7 +1,7 @@
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
 from pathlib import Path
-from typing import cast
+from typing import Any, cast
 
 from anyio.to_thread import run_sync
 from fastmcp import Context
@@ -9,9 +9,9 @@ from nbclient.exceptions import CellExecutionError
 
 from ._kernel_pool import KernelPool
 from ._notebook_store import (
-    CellResult,
+    CellReference,
     CellTarget,
-    cell_result,
+    cell_output_preview,
     notebook_lock,
     open_notebook_for_execution,
     validate_notebook_path,
@@ -21,10 +21,12 @@ _DEFAULT_TIMEOUT_SECONDS = 60
 
 
 @dataclass(frozen=True)
-class ExecutedCell(CellResult):
+class ExecutedCell(CellReference):
+    outputs: list[dict[str, Any]]
+    outputs_truncated: bool
     fresh_kernel: bool
-    skipped: bool = False
-    failed: bool = False
+    skipped: bool
+    failed: bool
 
 
 @dataclass(frozen=True)
@@ -61,9 +63,9 @@ async def execute_cell(
         python_executable: Absolute path to the client's Python on the server.
 
     Returns:
-        The cell with an output preview and source hash. `fresh_kernel` is true
-        if this call started the kernel. `skipped` is true if the cell did not run.
-        Use read_cell to inspect more saved output.
+        The cell's index, ID, output preview, and execution flags. `fresh_kernel`
+        marks kernel startup, `skipped` marks a cell that did not run, and
+        `failed` marks a kernel-reported error. Use read_cell for saved cell data.
     """
     target = CellTarget(content_hash, index=index, cell_id=cell_id)
     executed = [
@@ -97,9 +99,9 @@ async def execute_cells(
         continue_on_error: Continue to later targets after a cell error. Defaults to false.
 
     Returns:
-        One result per processed target, in request order, with an output preview
-        and source hash. If the batch started the kernel, only the first result
-        has `fresh_kernel` set to true. `skipped` marks cells that did not run.
+        Cell indices, IDs, output previews, and execution flags in request order.
+        If the batch started the kernel, only the first result has
+        `fresh_kernel` set to true.
     """
     if timeout <= 0:
         raise ValueError("Cell timeout must be a positive number of seconds")
@@ -119,11 +121,15 @@ async def execute_cells(
                     failed = True
                 # NBClient replaces outputs only when the cell runs.
                 skipped = not failed and executed.get("outputs") is previous_outputs
-                result = cell_result(notebook_path, index, executed, include_outputs=True)
+                outputs, outputs_truncated = cell_output_preview(executed)
                 yield ExecutedCell(
-                    result.index, result.cell_id, result.cell_type, result.cell,
-                    result.uri, result.content_hash, None, started and offset == 0,
-                    skipped=skipped, outputs_truncated=result.outputs_truncated, failed=failed
+                    index=index,
+                    cell_id=cast(str, executed["id"]),
+                    outputs=outputs,
+                    outputs_truncated=outputs_truncated,
+                    fresh_kernel=started and offset == 0,
+                    skipped=skipped,
+                    failed=failed,
                 )
                 if failed and not continue_on_error:
                     break

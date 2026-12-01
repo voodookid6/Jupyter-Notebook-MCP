@@ -13,8 +13,9 @@ from mcp.types import TextContent
 from nbclient import NotebookClient
 from nbformat import NotebookNode
 
-from jupyter_notebook_mcp._notebook_store import DEFAULT_MAX_OUTPUT_CHARS
+from jupyter_notebook_mcp._notebook_store import DEFAULT_MAX_OUTPUT_CHARS, CellVersion
 from jupyter_notebook_mcp.notebook_cell_executions import ExecutedCell
+from jupyter_notebook_mcp.notebook_file_tools import EditedCell
 from jupyter_notebook_mcp.server import mcp
 from tests._support import NotebookTestCase, call_cell, call_tool_as, write_notebook
 
@@ -38,7 +39,7 @@ class NotebookExecutionTests(NotebookTestCase):
 
                 first = await client.call_tool("execute_cell", {**args, "python_executable": str(python)})
                 assert first.structured_content is not None
-                lines = first.structured_content["cell"]["outputs"][0]["text"].splitlines()
+                lines = first.structured_content["outputs"][0]["text"].splitlines()
                 self.assertEqual([Path(line) for line in lines], [python, environment])
                 self.assertIs(first.structured_content["fresh_kernel"], True)
 
@@ -62,14 +63,14 @@ class NotebookExecutionTests(NotebookTestCase):
                 self.path.write_text(json.dumps(notebook), encoding="utf-8")
                 configured = await client.call_tool("execute_cell", args)
                 assert configured.structured_content is not None
-                lines = configured.structured_content["cell"]["outputs"][0]["text"].splitlines()
+                lines = configured.structured_content["outputs"][0]["text"].splitlines()
                 self.assertEqual([Path(line) for line in lines], [python, environment])
 
     async def test_execute_checks_hash_and_reuses_kernel_until_stopped(self) -> None:
         write_notebook(self.path, source="value = 42")
         async with Client(mcp) as client:
             initial = await call_cell(client, "read_cell", self.path, index=0)
-            runner = await call_cell(client, "add_cell", self.path, source="print(value)")
+            runner = await call_tool_as(client, "add_cell", self.path, CellVersion, source="print(value)")
             path_arg = {"path": str(self.path)}
             initial_args = {**path_arg, "index": 0, "content_hash": initial.content_hash}
             runner_args = {**path_arg, "cell_id": runner.cell_id, "content_hash": runner.content_hash}
@@ -91,14 +92,14 @@ class NotebookExecutionTests(NotebookTestCase):
             saved = await call_cell(client, "read_cell", self.path, cell_id=runner.cell_id, include_outputs=True)
             self.assertEqual(saved.content_hash, runner.content_hash)
             self.assertEqual(saved.cell["outputs"], [{"output_type": "stream", "name": "stdout", "text": "42\n"}])
-            self.assertEqual(second.structured_content["cell"], saved.cell)
+            self.assertEqual(second.structured_content["outputs"], saved.cell["outputs"])
 
             stopped = await client.call_tool("stop_kernel", path_arg)
             self.assertEqual(stopped.structured_content, {"stopped": True})
             restarted = await client.call_tool("execute_cell", runner_args)
             assert restarted.structured_content is not None
             self.assertIs(restarted.structured_content["fresh_kernel"], True)
-            self.assertEqual(restarted.structured_content["cell"]["outputs"][0]["ename"], "NameError")
+            self.assertEqual(restarted.structured_content["outputs"][0]["ename"], "NameError")
 
     async def test_execution_truncates_responses_and_saves_full_output(self) -> None:
         output_length = 2 * DEFAULT_MAX_OUTPUT_CHARS
@@ -106,7 +107,7 @@ class NotebookExecutionTests(NotebookTestCase):
         write_notebook(self.path, source=source)
         async with Client(mcp) as client:
             cell = await call_cell(client, "read_cell", self.path, index=0)
-            second = await call_cell(client, "add_cell", self.path, source=source)
+            second = await call_tool_as(client, "add_cell", self.path, CellVersion, source=source)
             path = {"path": str(self.path)}
             single = await client.call_tool("execute_cell", {**path, "index": 0, "content_hash": cell.content_hash})
             batch = await client.call_tool(
@@ -115,7 +116,7 @@ class NotebookExecutionTests(NotebookTestCase):
             assert single.structured_content is not None and batch.structured_content is not None
             for result in (single.structured_content, *batch.structured_content["result"]):
                 self.assertTrue(result["outputs_truncated"])
-                outputs = result["cell"]["outputs"]
+                outputs = result["outputs"]
                 self.assertLessEqual(len(json.dumps(outputs, separators=(",", ":"))), DEFAULT_MAX_OUTPUT_CHARS)
                 self.assertTrue(outputs[0]["text"])
                 saved = await call_cell(
@@ -143,7 +144,7 @@ class NotebookExecutionTests(NotebookTestCase):
                 client, "execute_cell", self.path, ExecutedCell, index=0, content_hash=cell.content_hash,
             )
             self.assertTrue(result.outputs_truncated)
-            outputs = result.cell["outputs"]
+            outputs = result.outputs
             self.assertLessEqual(len(json.dumps(outputs, separators=(",", ":"))), DEFAULT_MAX_OUTPUT_CHARS)
             self.assertEqual([output["output_type"] for output in outputs], ["display_data"] * 3)
             previews = [output["data"]["text/plain"] for output in outputs]
@@ -167,7 +168,7 @@ class NotebookExecutionTests(NotebookTestCase):
         path_arg = {"path": str(self.path)}
         async with Client(mcp) as client:
             slow = await call_cell(client, "read_cell", self.path, index=0)
-            quick = await call_cell(client, "add_cell", self.path, source="print('quick')")
+            quick = await call_tool_as(client, "add_cell", self.path, CellVersion, source="print('quick')")
             slow_target = {"index": 0, "content_hash": slow.content_hash}
             quick_target = {"cell_id": quick.cell_id, "content_hash": quick.content_hash}
 
@@ -203,7 +204,7 @@ class NotebookExecutionTests(NotebookTestCase):
 
         async with Client(mcp) as client:
             first = await call_cell(client, "read_cell", self.path, index=0)
-            later = await call_cell(client, "add_cell", self.path, source="print('later')")
+            later = await call_tool_as(client, "add_cell", self.path, CellVersion, source="print('later')")
             args = {
                 "path": str(self.path),
                 "targets": [
@@ -241,7 +242,7 @@ class NotebookExecutionTests(NotebookTestCase):
                 restarted = await client.call_tool("execute_cell", args)
                 assert restarted.structured_content is not None
                 self.assertIs(restarted.structured_content["fresh_kernel"], True)
-                self.assertEqual(restarted.structured_content["cell"]["outputs"][0]["text"], "fresh\n")
+                self.assertEqual(restarted.structured_content["outputs"][0]["text"], "fresh\n")
 
     async def test_failed_kernel_start_leaves_no_kernel_to_reuse(self) -> None:
         async def fail_to_connect(_client: NotebookClient) -> None:
@@ -299,7 +300,7 @@ class NotebookExecutionTests(NotebookTestCase):
             first = await client.call_tool(
                 "execute_cell", {**path_arg, "index": 0, "content_hash": empty.content_hash},
             )
-            populated = await call_cell(client, "add_cell", self.path, source="pass")
+            populated = await call_tool_as(client, "add_cell", self.path, CellVersion, source="pass")
             second = await client.call_tool(
                 "execute_cell", {**path_arg, "cell_id": populated.cell_id, "content_hash": populated.content_hash},
             )
@@ -308,7 +309,7 @@ class NotebookExecutionTests(NotebookTestCase):
             self.assertIs(second.structured_content["fresh_kernel"], False)
             self.assertIs(first.structured_content["skipped"], True)
             self.assertIs(second.structured_content["skipped"], False)
-            self.assertEqual(second.structured_content["cell"]["outputs"], [])
+            self.assertEqual(second.structured_content["outputs"], [])
 
     async def test_live_display_updates_follow_a_cell_across_calls(self) -> None:
         write_notebook(self.path, source="from IPython.display import display\nhandle = display('before', display_id=True)")
@@ -318,8 +319,8 @@ class NotebookExecutionTests(NotebookTestCase):
             await client.call_tool(
                 "execute_cell", {**path_arg, "cell_id": original.cell_id, "content_hash": original.content_hash},
             )
-            await call_cell(client, "add_cell", self.path, index=0, source="# Inserted", cell_type="markdown")
-            updater = await call_cell(client, "add_cell", self.path, source="handle.update('after')")
+            await call_tool_as(client, "add_cell", self.path, CellVersion, index=0, source="# Inserted", cell_type="markdown")
+            updater = await call_tool_as(client, "add_cell", self.path, CellVersion, source="handle.update('after')")
             executed = await client.call_tool(
                 "execute_cell", {**path_arg, "cell_id": updater.cell_id, "content_hash": updater.content_hash},
             )
@@ -339,25 +340,25 @@ class NotebookExecutionTests(NotebookTestCase):
             await client.call_tool(
                 "execute_cell", {**path_arg, "index": 0, "content_hash": original.content_hash},
             )
-            replacement = await call_cell(
-                client, "edit_cell", self.path, index=0, source="pass", content_hash=original.content_hash,
+            replacement = await call_tool_as(
+                client, "edit_cell", self.path, EditedCell, index=0, source="pass", content_hash=original.content_hash,
             )
-            updater = await call_cell(client, "add_cell", self.path, source="handle.update('after')")
+            updater = await call_tool_as(client, "add_cell", self.path, CellVersion, source="handle.update('after')")
             result = await client.call_tool("execute_cells", {**path_arg, "targets": [
                 {"index": 0, "content_hash": replacement.content_hash},
                 {"cell_id": updater.cell_id, "content_hash": updater.content_hash},
             ]})
             assert result.structured_content is not None
             rerun, update = result.structured_content["result"]
-            self.assertEqual(rerun["cell"]["outputs"], [])
-            self.assertEqual(update["cell"]["outputs"], [])
+            self.assertEqual(rerun["outputs"], [])
+            self.assertEqual(update["outputs"], [])
 
     async def test_execute_cells_continue_on_error_runs_later_targets_in_request_order(self) -> None:
         write_notebook(self.path, source="print(value)")
         async with Client(mcp) as client:
             reader = await call_cell(client, "read_cell", self.path, index=0)
-            setup = await call_cell(client, "add_cell", self.path, source="value = 42")
-            failing = await call_cell(client, "add_cell", self.path, source="raise ValueError('example')")
+            setup = await call_tool_as(client, "add_cell", self.path, CellVersion, source="value = 42")
+            failing = await call_tool_as(client, "add_cell", self.path, CellVersion, source="raise ValueError('example')")
             path_arg = {"path": str(self.path)}
             setup_target = {"cell_id": setup.cell_id, "content_hash": setup.content_hash}
             reader_target = {"index": 0, "content_hash": reader.content_hash}
@@ -380,18 +381,18 @@ class NotebookExecutionTests(NotebookTestCase):
             first, second, third = executed.structured_content["result"]
             self.assertEqual([first["index"], second["index"], third["index"]], [1, 2, 0])
             self.assertEqual([first["fresh_kernel"], second["fresh_kernel"], third["fresh_kernel"]], [True, False, False])
-            self.assertEqual(second["cell"]["outputs"][0]["ename"], "ValueError")
-            self.assertEqual(third["cell"]["outputs"][0]["text"], "42\n")
+            self.assertEqual(second["outputs"][0]["ename"], "ValueError")
+            self.assertEqual(third["outputs"][0]["text"], "42\n")
             saved = await call_cell(client, "read_cell", self.path, index=0, include_outputs=True)
-            self.assertEqual(saved.cell, third["cell"])
+            self.assertEqual(saved.cell["outputs"], third["outputs"])
             self.assertEqual(saved.content_hash, reader.content_hash)
 
     async def test_execute_cells_saves_once_when_the_batch_ends(self) -> None:
         write_notebook(self.path, source="print('first result')")
         async with Client(mcp) as client:
             first = await call_cell(client, "read_cell", self.path, index=0)
-            second = await call_cell(
-                client, "add_cell", self.path,
+            second = await call_tool_as(
+                client, "add_cell", self.path, CellVersion,
                 source=(
                     "import json\n"
                     "from pathlib import Path\n"
@@ -408,7 +409,7 @@ class NotebookExecutionTests(NotebookTestCase):
             })
             assert executed.structured_content is not None
             _, reader = executed.structured_content["result"]
-            self.assertEqual(reader["cell"]["outputs"][0]["text"], "1\n")
+            self.assertEqual(reader["outputs"][0]["text"], "1\n")
             saved = await call_cell(client, "read_cell", self.path, index=0, include_outputs=True)
             self.assertEqual(saved.cell["outputs"][0]["text"], "first result\n")
 
@@ -425,11 +426,11 @@ class NotebookExecutionTests(NotebookTestCase):
 
         async with Client(mcp) as client:
             first = await call_cell(client, "read_cell", self.path, index=0)
-            failing = await call_cell(
-                client, "add_cell", self.path,
+            failing = await call_tool_as(
+                client, "add_cell", self.path, CellVersion,
                 source="print('before error')\nraise ValueError('example')",
             )
-            later = await call_cell(client, "add_cell", self.path, source="print('should not run')")
+            later = await call_tool_as(client, "add_cell", self.path, CellVersion, source="print('should not run')")
             before = await call_cell(client, "read_cell", self.path, cell_id=later.cell_id, include_outputs=True)
 
             with patch.object(NotebookClient, "async_execute_cell", new=append_late_output):
@@ -443,16 +444,16 @@ class NotebookExecutionTests(NotebookTestCase):
             assert executed.structured_content is not None
             succeeded, failed = executed.structured_content["result"]
             self.assertEqual([succeeded["cell_id"], failed["cell_id"]], [first.cell_id, failing.cell_id])
-            self.assertEqual(succeeded["cell"]["outputs"][0]["text"], "ran\n")
-            self.assertEqual(failed["cell"]["outputs"][0]["text"], "before error\n")
+            self.assertEqual(succeeded["outputs"][0]["text"], "ran\n")
+            self.assertEqual(failed["outputs"][0]["text"], "before error\n")
             self.assertIs(failed["skipped"], False)
-            self.assertEqual(failed["cell"]["outputs"][-2]["ename"], "ValueError")
-            self.assertEqual(failed["cell"]["outputs"][-1]["text"], "after error\n")
+            self.assertEqual(failed["outputs"][-2]["ename"], "ValueError")
+            self.assertEqual(failed["outputs"][-1]["text"], "after error\n")
             for result in (succeeded, failed):
                 saved = await call_cell(
                     client, "read_cell", self.path, cell_id=result["cell_id"], include_outputs=True,
                 )
-                self.assertEqual(saved.cell, result["cell"])
+                self.assertEqual(saved.cell["outputs"], result["outputs"])
             after = await call_cell(client, "read_cell", self.path, cell_id=later.cell_id, include_outputs=True)
             self.assertEqual(after.cell, before.cell)
 
@@ -466,7 +467,7 @@ class NotebookExecutionTests(NotebookTestCase):
         self.path.write_text(json.dumps(notebook), encoding="utf-8")
         async with Client(mcp) as client:
             first = await call_cell(client, "read_cell", self.path, index=0)
-            second = await call_cell(client, "add_cell", self.path, source="print('ran')")
+            second = await call_tool_as(client, "add_cell", self.path, CellVersion, source="print('ran')")
             executed = await client.call_tool("execute_cells", {
                 "path": str(self.path),
                 "targets": [
@@ -478,8 +479,8 @@ class NotebookExecutionTests(NotebookTestCase):
             skipped_result, executed_result = executed.structured_content["result"]
             self.assertIs(skipped_result["skipped"], True)
             self.assertIs(executed_result["skipped"], False)
-            self.assertEqual(skipped_result["cell"]["outputs"], skipped["outputs"])
-            self.assertEqual(executed_result["cell"]["outputs"][0]["text"], "ran\n")
+            self.assertEqual(skipped_result["outputs"], skipped["outputs"])
+            self.assertEqual(executed_result["outputs"][0]["text"], "ran\n")
 
     async def test_interrupt_kernel_returns_false_with_no_kernel(self) -> None:
         path_arg = {"path": str(self.path)}
@@ -494,8 +495,8 @@ class NotebookExecutionTests(NotebookTestCase):
             )
 
             # Initialize the kernel and establish persistent state.
-            edited = await call_cell(
-                client, "edit_cell", self.path,
+            edited = await call_tool_as(
+                client, "edit_cell", self.path, EditedCell,
                 cell_id=cell.cell_id,
                 source="sentinel = 12345",
                 content_hash=cell.content_hash,
@@ -509,8 +510,8 @@ class NotebookExecutionTests(NotebookTestCase):
             )
 
             started = self.directory / "interrupt-cell-started"
-            edited = await call_cell(
-                client, "edit_cell", self.path,
+            edited = await call_tool_as(
+                client, "edit_cell", self.path, EditedCell,
                 cell_id=initialized.cell_id,
                 source=(
                     "from pathlib import Path\n"
@@ -518,7 +519,7 @@ class NotebookExecutionTests(NotebookTestCase):
                     "while True:\n"
                     "    pass"
                 ),
-                content_hash=initialized.content_hash,
+                content_hash=edited.content_hash,
             )
 
             async with asyncio.TaskGroup() as tasks:
@@ -550,7 +551,7 @@ class NotebookExecutionTests(NotebookTestCase):
 
             assert result.structured_content is not None
 
-            outputs = result.structured_content["cell"]["outputs"]
+            outputs = result.structured_content["outputs"]
 
             self.assertTrue(
                 any(
@@ -570,8 +571,8 @@ class NotebookExecutionTests(NotebookTestCase):
             )
 
             # Verify that the original kernel and its state survived.
-            edited = await call_cell(
-                client, "edit_cell", self.path,
+            edited = await call_tool_as(
+                client, "edit_cell", self.path, EditedCell,
                 cell_id=cell.cell_id,
                 source="print(sentinel)",
                 content_hash=cell.content_hash,
@@ -593,7 +594,7 @@ class NotebookExecutionTests(NotebookTestCase):
                 "Kernel was restarted after interruption",
             )
 
-            outputs = result.structured_content["cell"]["outputs"]
+            outputs = result.structured_content["outputs"]
 
             self.assertTrue(
                 any(

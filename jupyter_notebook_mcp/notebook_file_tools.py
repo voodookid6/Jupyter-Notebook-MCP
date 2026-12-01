@@ -6,16 +6,18 @@ from markdown_it import MarkdownIt
 
 from ._notebook_store import (
     DEFAULT_MAX_OUTPUT_CHARS,
-    CellResult,
+    CellVersion,
     CellTarget,
     CellType,
+    ReadCellResult,
     cell_index,
-    cell_result,
+    cell_version,
     checked_cell_index,
     checked_cells,
     create_notebook_file,
     notebook_format,
     open_cells,
+    read_cell_result,
 )
 
 
@@ -45,6 +47,11 @@ class NotebookOverview:
     cell_count: int
     headings: list[NotebookHeading]
     description: str | None
+
+
+@dataclass(frozen=True)
+class EditedCell(CellVersion):
+    diff: str
 
 
 @dataclass(frozen=True)
@@ -116,7 +123,7 @@ async def read_cell(
     *,
     include_outputs: bool = False,
     max_output_chars: int = DEFAULT_MAX_OUTPUT_CHARS,
-) -> CellResult:
+) -> ReadCellResult:
     """Read one cell from an existing Jupyter notebook.
 
     Provide exactly one of `index` or `cell_id`. The result includes the cell's
@@ -139,7 +146,7 @@ async def read_cell(
         raise ValueError("max_output_chars must be at least 2")
     async with open_cells(path) as (notebook_path, cells):
         position = cell_index(cells, index, cell_id)
-        return cell_result(
+        return read_cell_result(
             notebook_path, position, cells[position],
             include_outputs=include_outputs, max_output_chars=max_output_chars
         )
@@ -151,7 +158,7 @@ async def read_cells(
     cell_ids: list[str] | None = None,
     *,
     include_outputs: bool = False,
-) -> list[CellResult]:
+) -> list[ReadCellResult]:
     """Read several cells from the same notebook in the order requested.
 
     Provide either `indices` or `cell_ids`. Each result includes the cell's
@@ -175,7 +182,7 @@ async def read_cells(
         else:
             positions = [cell_index(cells, None, cell_id) for cell_id in (cell_ids or [])]
         return [
-            cell_result(notebook_path, position, cells[position], include_outputs=include_outputs)
+            read_cell_result(notebook_path, position, cells[position], include_outputs=include_outputs)
             for position in positions
         ]
 
@@ -186,12 +193,11 @@ async def add_cell(
     cell_type: CellType = "code",
     index: int | None = None,
     cell_id: str | None = None,
-) -> CellResult:
+) -> CellVersion:
     """Insert a cell into an existing Jupyter notebook and save it.
 
     Provide either `index` or `cell_id` to insert before a cell. Omit both to
-    append. The result includes the new cell's index, ID, type, data, MCP
-    resource URI, and source `content_hash` for `edit_cell` or `remove_cell`.
+    append. The result includes the new cell's index, ID, and source hash.
 
     Args:
         path: Path to an existing .ipynb file on the server.
@@ -201,9 +207,9 @@ async def add_cell(
         cell_id: ID of the existing cell to insert before.
 
     Returns:
-        The new cell data, index, ID, type, resource URI, and source hash.
+        The new cell's index, ID, and source hash.
     """
-    async with open_cells(path, write=True) as (notebook_path, cells):
+    async with open_cells(path, write=True) as (_, cells):
         end = len(cells)
         if cell_id is None and (index is None or index == end):
             position = end
@@ -211,7 +217,7 @@ async def add_cell(
             position = cell_index(cells, index, cell_id)
         cell = cell_constructors[cell_type](source)
         cells.insert(position, cell)
-        return cell_result(notebook_path, position, cell)
+        return cell_version(position, cell)
 
 
 async def edit_cell(
@@ -220,12 +226,12 @@ async def edit_cell(
     content_hash: str,
     index: int | None = None,
     cell_id: str | None = None,
-) -> CellResult:
+) -> EditedCell:
     """Replace the full source of one existing cell and save the notebook.
 
     Provide exactly one of `index` or `cell_id` and the hash of the version
     your edit is based on. If the cell has changed, read it again before
-    editing. The result includes the updated cell and its new hash.
+    editing. The result includes the cell's new source hash.
 
     Args:
         path: Path to an existing .ipynb file on the server.
@@ -235,10 +241,9 @@ async def edit_cell(
         cell_id: ID of the cell to edit, as returned by a previous tool call.
 
     Returns:
-        The updated cell data, index, ID, type, resource URI, and new source hash,
-        plus a `diff` of old vs new source.
+        The cell's index, ID, new source hash, and a source `diff`.
     """
-    async with open_cells(path, write=True) as (notebook_path, cells):
+    async with open_cells(path, write=True) as (_, cells):
         position = checked_cell_index(cells, index, cell_id, content_hash)
         cell = cells[position]
         old_source = cast(str, cell["source"])
@@ -252,7 +257,8 @@ async def edit_cell(
                 lineterm="",
             )
         )
-        return cell_result(notebook_path, position, cell, diff=diff)
+        version = cell_version(position, cell)
+        return EditedCell(version.index, version.cell_id, version.content_hash, diff)
 
 
 async def clear_output(
@@ -260,7 +266,7 @@ async def clear_output(
     content_hash: str,
     index: int | None = None,
     cell_id: str | None = None,
-) -> CellResult:
+) -> CellVersion:
     """Clear one code cell's saved outputs and reset its execution count.
 
     Args:
@@ -273,28 +279,25 @@ async def clear_output(
     return cleared[0]
 
 
-async def clear_outputs(path: str, targets: list[CellTarget]) -> list[CellResult]:
+async def clear_outputs(path: str, targets: list[CellTarget]) -> list[CellVersion]:
     """Clear saved outputs and reset execution counts for multiple code cells.
 
     Each target needs an index or cell ID and its current content hash.
-    All targets are validated before any outputs are cleared. The updated
-    cells are returned in request order.
+    All targets are validated before any outputs are cleared. Cell indices, IDs,
+    and source hashes are returned in request order.
 
     Args:
         path: Path to an existing .ipynb file on the server.
         targets: Nonempty list of distinct code cells and their source hashes.
     """
-    async with open_cells(path, write=True) as (notebook_path, cells):
+    async with open_cells(path, write=True) as (_, cells):
         selected = checked_cells(cells, targets)
         if any(cell["cell_type"] != "code" for cell in selected.values()):
             raise ValueError("Only code cell outputs can be cleared")
         for cell in selected.values():
             cell["outputs"] = []
             cell["execution_count"] = None
-        return [
-            cell_result(notebook_path, index, cell, include_outputs=True)
-            for index, cell in selected.items()
-        ]
+        return [cell_version(index, cell) for index, cell in selected.items()]
 
 
 async def move_cell(

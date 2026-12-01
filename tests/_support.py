@@ -2,15 +2,14 @@ import json
 import sys
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from typing import TypeVar
+from typing import Literal, TypeVar
 from unittest import IsolatedAsyncioTestCase
 from unittest.mock import patch
 
 from fastmcp import Client
 from fastmcp.client.transports import ClientTransport
 
-from jupyter_notebook_mcp._notebook_store import CellResult
-from jupyter_notebook_mcp.notebook_file_tools import MovedCell
+from jupyter_notebook_mcp._notebook_store import ReadCellResult
 
 Transport = TypeVar("Transport", bound=ClientTransport)
 ResultT = TypeVar("ResultT", bound=object)
@@ -39,8 +38,10 @@ def write_notebook(
     )
 
 
-async def call_cell(client: Client[Transport], name: str, path: Path, **args: str | int | bool) -> CellResult:
-    return await call_tool_as(client, name, path, CellResult, **args)
+async def call_cell(
+    client: Client[Transport], name: Literal["read_cell"], path: Path, **args: str | int | bool
+) -> ReadCellResult:
+    return await call_tool_as(client, name, path, ReadCellResult, **args)
 
 
 async def call_tool_as(

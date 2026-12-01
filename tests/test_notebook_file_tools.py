@@ -14,6 +14,7 @@ from jupyter_notebook_mcp import _cell_search
 from jupyter_notebook_mcp._notebook_store import (
     DEFAULT_MAX_OUTPUT_CHARS,
     CellTarget,
+    CellVersion,
     NotebookWriter,
     create_notebook_file,
     notebook_format,
@@ -22,7 +23,7 @@ from jupyter_notebook_mcp._notebook_store import (
 )
 from jupyter_notebook_mcp.server import mcp
 from tests._support import NotebookTestCase, call_cell, call_tool_as, write_notebook
-from jupyter_notebook_mcp.notebook_file_tools import MovedCell, clear_output, read_cell
+from jupyter_notebook_mcp.notebook_file_tools import EditedCell, MovedCell, clear_output, read_cell
 
 
 class NotebookFileToolTests(NotebookTestCase):
@@ -33,7 +34,7 @@ class NotebookFileToolTests(NotebookTestCase):
             self.assertEqual(created.structured_content, {"path": str(path.resolve())})
             self.assertEqual(json.loads(path.read_text(encoding="utf-8"))["cells"], [])
 
-            added = await call_cell(client, "add_cell", path, source="print(1)")
+            added = await call_tool_as(client, "add_cell", path, CellVersion, source="print(1)")
             self.assertEqual(added.index, 0)
             before = path.read_bytes()
             rejected = await client.call_tool("create_notebook", {"path": str(path)}, raise_on_error=False)
@@ -51,14 +52,14 @@ class NotebookFileToolTests(NotebookTestCase):
         write_notebook(self.path, source="# Code comment")
         description = "# **Setup** ###\n\nSetup details.\n\n## Notes"
         async with Client(mcp) as client:
-            await call_cell(client, "add_cell", self.path, index=0, cell_type="markdown", source=description)
-            await call_cell(client, "add_cell", self.path, cell_type="raw", source="# Raw text")
-            await call_cell(
-                client, "add_cell", self.path, cell_type="markdown",
+            await call_tool_as(client, "add_cell", self.path, CellVersion, index=0, cell_type="markdown", source=description)
+            await call_tool_as(client, "add_cell", self.path, CellVersion, cell_type="raw", source="# Raw text")
+            await call_tool_as(
+                client, "add_cell", self.path, CellVersion, cell_type="markdown",
                 source="Some text.\n\n```python\n# In a code fence\n```\n\n> # Quoted heading",
             )
-            await call_cell(
-                client, "add_cell", self.path, cell_type="markdown",
+            await call_tool_as(
+                client, "add_cell", self.path, CellVersion, cell_type="markdown",
                 source="Analysis\n--------\n\n## Data [preparation](https://example.test)\n\n# Results",
             )
             before = self.path.read_bytes()
@@ -89,7 +90,7 @@ class NotebookFileToolTests(NotebookTestCase):
         ])
         self.path.write_text(json.dumps(notebook), encoding="utf-8")
         async with Client(mcp) as client:
-            markdown = await call_cell(client, "add_cell", self.path, cell_type="markdown", source="## a.b")
+            markdown = await call_tool_as(client, "add_cell", self.path, CellVersion, cell_type="markdown", source="## a.b")
             before = self.path.read_bytes()
             args = {"path": str(self.path), "query": "a.b"}
             source_match = {
@@ -207,8 +208,8 @@ class NotebookFileToolTests(NotebookTestCase):
     async def test_search_cells_can_search_a_subset_by_index_or_id(self) -> None:
         write_notebook(self.path, source="needle in first cell")
         async with Client(mcp) as client:
-            middle = await call_cell(client, "add_cell", self.path, source="needle in middle cell")
-            last = await call_cell(client, "add_cell", self.path, source="needle in last cell")
+            middle = await call_tool_as(client, "add_cell", self.path, CellVersion, source="needle in middle cell")
+            last = await call_tool_as(client, "add_cell", self.path, CellVersion, source="needle in last cell")
             args = {"path": str(self.path), "query": "needle", "limit": 2}
             by_index = await client.call_tool("search_cells", {**args, "indices": [2, 1, 2]})
             by_id = await client.call_tool("search_cells", {**args, "cell_ids": [last.cell_id, middle.cell_id]})
@@ -345,22 +346,25 @@ class NotebookFileToolTests(NotebookTestCase):
 
     async def test_add_inserts_before_an_anchor_or_appends(self) -> None:
         async with Client(mcp) as client:
-            inserted = await call_cell(
-                client, "add_cell", self.path, cell_id="existing", cell_type="markdown", source="# Title"
+            inserted = await call_tool_as(
+                client, "add_cell", self.path, CellVersion, cell_id="existing", cell_type="markdown", source="# Title"
             )
-            appended = await call_cell(client, "add_cell", self.path, cell_type="raw", source="raw text")
+            appended = await call_tool_as(client, "add_cell", self.path, CellVersion, cell_type="raw", source="raw text")
             original = await call_cell(client, "read_cell", self.path, index=1)
             saved = await call_cell(client, "read_cell", self.path, cell_id=inserted.cell_id)
+            saved_raw = await call_cell(client, "read_cell", self.path, cell_id=appended.cell_id)
 
-        self.assertEqual((inserted.index, inserted.cell_type), (0, "markdown"))
+        self.assertEqual((saved.index, saved.cell_type), (0, "markdown"))
         self.assertEqual((original.index, original.cell_id), (1, "existing"))
-        self.assertEqual((appended.index, appended.cell_type), (2, "raw"))
-        self.assertEqual(saved, inserted)
+        self.assertEqual((saved_raw.index, saved_raw.cell_type), (2, "raw"))
+        self.assertEqual(saved.content_hash, inserted.content_hash)
+        self.assertEqual(saved_raw.content_hash, appended.content_hash)
 
     async def test_read_cells_preserves_request_order_and_filters_outputs(self) -> None:
         async with Client(mcp) as client:
             original = await call_cell(client, "read_cell", self.path, index=0)
-            appended = await call_cell(client, "add_cell", self.path, source="# End", cell_type="markdown")
+            added = await call_tool_as(client, "add_cell", self.path, CellVersion, source="# End", cell_type="markdown")
+            appended = await call_cell(client, "read_cell", self.path, cell_id=added.cell_id)
             with_outputs = await call_cell(client, "read_cell", self.path, index=0, include_outputs=True)
             before = self.path.read_bytes()
             by_index = await client.call_tool("read_cells", {"path": str(self.path), "indices": [1, 0]})
@@ -379,8 +383,8 @@ class NotebookFileToolTests(NotebookTestCase):
             rerun = await call_cell(reader, "read_cell", self.path, index=0)
             self.assertEqual(original.content_hash, rerun.content_hash)
 
-            edited = await call_cell(
-                editor, "edit_cell", self.path, cell_id=original.cell_id,
+            edited = await call_tool_as(
+                editor, "edit_cell", self.path, EditedCell, cell_id=original.cell_id,
                 source="print(2)", content_hash=original.content_hash,
             )
             self.assertNotEqual(edited.content_hash, original.content_hash)
@@ -400,11 +404,13 @@ class NotebookFileToolTests(NotebookTestCase):
         async with Client(mcp) as client:
             original = await call_cell(client, "read_cell", self.path, index=0)
             self.assertEqual(original.cell["source"], "print(1)")
-            edited = await call_cell(
-                client, "edit_cell", self.path, index=0,
+            edited = await call_tool_as(
+                client, "edit_cell", self.path, EditedCell, index=0,
                 source="print(2)\nprint(3)", content_hash=original.content_hash,
             )
-            self.assertEqual(edited.cell["source"], "print(2)\nprint(3)")
+            saved = await call_cell(client, "read_cell", self.path, cell_id=edited.cell_id)
+            self.assertEqual(saved.cell["source"], "print(2)\nprint(3)")
+            self.assertEqual(saved.content_hash, edited.content_hash)
             self.assertNotEqual(edited.content_hash, original.content_hash)
             assert edited.diff
             self.assertIn("-print(1)", edited.diff)
@@ -414,8 +420,8 @@ class NotebookFileToolTests(NotebookTestCase):
     async def test_move_cell_returns_old_and_new_index(self) -> None:
         async with Client(mcp) as client:
             first = await call_cell(client, "read_cell", self.path, index=0)
-            second = await call_cell(client, "add_cell", self.path, source="print(2)")
-            third = await call_cell(client, "add_cell", self.path, source="print(3)")
+            second = await call_tool_as(client, "add_cell", self.path, CellVersion, source="print(2)")
+            third = await call_tool_as(client, "add_cell", self.path, CellVersion, source="print(3)")
 
             moved = await call_tool_as(
                 client, "move_cell", self.path, MovedCell,
@@ -435,7 +441,7 @@ class NotebookFileToolTests(NotebookTestCase):
     async def test_move_cell_by_id(self) -> None:
         async with Client(mcp) as client:
             first = await call_cell(client, "read_cell", self.path, index=0)
-            second = await call_cell(client, "add_cell", self.path, source="print(2)")
+            second = await call_tool_as(client, "add_cell", self.path, CellVersion, source="print(2)")
             moved = await call_tool_as(
                 client, "move_cell", self.path, MovedCell,
                 cell_id=second.cell_id,
@@ -452,7 +458,7 @@ class NotebookFileToolTests(NotebookTestCase):
     async def test_move_cell_rejects_stale_hash_and_out_of_range(self) -> None:
         async with Client(mcp) as client:
             original = await call_cell(client, "read_cell", self.path, index=0)
-            second = await call_cell(client, "add_cell", self.path, source="print(2)")
+            second = await call_tool_as(client, "add_cell", self.path, CellVersion, source="print(2)")
 
             stale = await client.call_tool(
                 "move_cell",
@@ -478,7 +484,8 @@ class NotebookFileToolTests(NotebookTestCase):
 
             # unchanged
             self.assertEqual(await call_cell(client, "read_cell", self.path, index=0), original)
-            self.assertEqual(await call_cell(client, "read_cell", self.path, index=1), second)
+            saved_second = await call_cell(client, "read_cell", self.path, index=1)
+            self.assertEqual((saved_second.cell_id, saved_second.content_hash), (second.cell_id, second.content_hash))
 
     async def test_concurrent_edits_of_the_same_version_only_save_once(self) -> None:
         async with Client(mcp) as client:
@@ -618,17 +625,18 @@ class NotebookFileToolTests(NotebookTestCase):
             self.assertTrue(stale.is_error)
             self.assertEqual(self.path.read_bytes(), before)
 
-            cleared = await call_cell(client, "clear_output", self.path, cell_id=original.cell_id, content_hash=original.content_hash)
+            cleared = await call_tool_as(client, "clear_output", self.path, CellVersion, cell_id=original.cell_id, content_hash=original.content_hash)
             saved = await call_cell(client, "read_cell", self.path, index=0, include_outputs=True)
-            self.assertEqual(cleared, saved)
+            self.assertEqual(cleared, CellVersion(saved.index, saved.cell_id, saved.content_hash))
             self.assertEqual(saved.cell, {**original.cell, "outputs": [], "execution_count": None})
             self.assertEqual(saved.content_hash, original.content_hash)
 
     async def test_clear_outputs_validates_the_batch_and_returns_cells_in_request_order(self) -> None:
         async with Client(mcp) as client:
             first = await call_cell(client, "read_cell", self.path, index=0)
-            markdown = await call_cell(client, "add_cell", self.path, source="# Notes", cell_type="markdown")
-            last = await call_cell(client, "add_cell", self.path, source="print(2)")
+            first_version = CellVersion(first.index, first.cell_id, first.content_hash)
+            markdown = await call_tool_as(client, "add_cell", self.path, CellVersion, source="# Notes", cell_type="markdown")
+            last = await call_tool_as(client, "add_cell", self.path, CellVersion, source="print(2)")
             notebook = json.loads(self.path.read_bytes())
             notebook["cells"][last.index]["outputs"] = notebook["cells"][first.index]["outputs"]
             notebook["cells"][last.index]["execution_count"] = 7
@@ -655,17 +663,19 @@ class NotebookFileToolTests(NotebookTestCase):
                 await call_cell(client, "read_cell", self.path, index=position, include_outputs=True)
                 for position in (last.index, first.index)
             ]
-            self.assertEqual(result.structured_content, {"result": [asdict(cell) for cell in saved]})
+            self.assertEqual(result.structured_content, {"result": [asdict(last), asdict(first_version)]})
             self.assertEqual([cell.cell["outputs"] for cell in saved], [[], []])
             self.assertEqual([cell.cell["execution_count"] for cell in saved], [None, None])
-            self.assertEqual((await call_cell(client, "read_cell", self.path, index=markdown.index)).cell, markdown.cell)
+            saved_markdown = await call_cell(client, "read_cell", self.path, index=markdown.index)
+            self.assertEqual(saved_markdown.cell["source"], "# Notes")
+            self.assertEqual(saved_markdown.content_hash, markdown.content_hash)
 
     async def test_remove_requires_a_current_hash_and_persists_by_id_and_index(self) -> None:
         async with Client(mcp) as client:
             original = await call_cell(client, "read_cell", self.path, index=0)
-            appended = await call_cell(client, "add_cell", self.path, source="print(3)")
-            edited = await call_cell(
-                client, "edit_cell", self.path, cell_id=original.cell_id,
+            appended = await call_tool_as(client, "add_cell", self.path, CellVersion, source="print(3)")
+            edited = await call_tool_as(
+                client, "edit_cell", self.path, EditedCell, cell_id=original.cell_id,
                 source="print(2)", content_hash=original.content_hash,
             )
             target = {"path": str(self.path), "cell_id": original.cell_id}
@@ -691,8 +701,8 @@ class NotebookFileToolTests(NotebookTestCase):
     async def test_remove_cells_rejects_partial_batches_and_returns_original_indices(self) -> None:
         async with Client(mcp) as client:
             first = await call_cell(client, "read_cell", self.path, index=0)
-            middle = await call_cell(client, "add_cell", self.path, source="keep")
-            last = await call_cell(client, "add_cell", self.path, source="remove")
+            middle = await call_tool_as(client, "add_cell", self.path, CellVersion, source="keep")
+            last = await call_tool_as(client, "add_cell", self.path, CellVersion, source="remove")
             by_index = {"index": 2, "content_hash": last.content_hash}
             by_id = {"cell_id": first.cell_id, "content_hash": first.content_hash}
             before = self.path.read_bytes()
@@ -728,8 +738,8 @@ class NotebookFileToolTests(NotebookTestCase):
             original = await call_cell(client, "read_cell", self.path, index=0)
             self.assertEqual(await call_cell(client, "read_cell", self.path, cell_id=original.cell_id), original)
             self.assertEqual(self.path.read_bytes(), before)
-            await call_cell(
-                client, "edit_cell", self.path, cell_id=original.cell_id,
+            await call_tool_as(
+                client, "edit_cell", self.path, EditedCell, cell_id=original.cell_id,
                 source="legacy edit", content_hash=original.content_hash,
             )
         self.assertRegex(self.path.read_text(encoding="utf-8"), rf'"id"\s*:\s*"{original.cell_id}"')

@@ -10,12 +10,13 @@ from subprocess import DEVNULL
 from sys import executable
 from typing import Protocol, cast
 
-from anyio import CancelScope
 from fastmcp.server.lifespan import lifespan
 from jupyter_client.kernelspec import KernelSpec, KernelSpecManager, NoSuchKernel
 from jupyter_client.manager import AsyncKernelManager
 from nbclient import NotebookClient
 from nbformat import NotebookNode
+
+from ._async_utils import wait_for_task
 
 _logger = logging.getLogger(__name__)
 _PYTHON_SETTING = "JUPYTER_NOTEBOOK_MCP_PYTHON_EXECUTABLE"
@@ -193,7 +194,7 @@ class KernelPool:
             self._cancel_idle(kernel)
             task = asyncio.create_task(self._shutdown(path, kernel))
             kernel.shutdown_task = task
-        await self._wait_for_cleanup(task)
+        await wait_for_task(task, logger=_logger, failure_message="Kernel cleanup failed during cancellation")
         return True
 
     async def _shutdown(self, path: Path, kernel: _Kernel) -> None:
@@ -205,24 +206,6 @@ class KernelPool:
         else:
             await kernel.manager.cleanup_resources()
         del self._kernels[path]
-
-    @staticmethod
-    async def _wait_for_cleanup(task: asyncio.Task[None]) -> None:
-        cancellation = None
-        # Shield both AnyIO cancel scopes and direct asyncio task cancellation.
-        with CancelScope(shield=True):
-            while not task.done():
-                try:
-                    await asyncio.shield(task)
-                except asyncio.CancelledError as error:
-                    cancellation = error
-                except Exception:
-                    break
-        if cancellation is not None:
-            if not task.cancelled() and (error := task.exception()) is not None:
-                _logger.error("Kernel cleanup failed during cancellation", exc_info=error)
-            raise cancellation
-        task.result()
 
     async def interrupt(self, path: Path) -> bool:
         """Interrupt the notebook's running kernel without stopping it.
@@ -240,7 +223,8 @@ class KernelPool:
         return True
 
     async def close(self) -> None:
-        await self._wait_for_cleanup(asyncio.create_task(self._close_kernels()))
+        task = asyncio.create_task(self._close_kernels())
+        await wait_for_task(task, logger=_logger, failure_message="Kernel cleanup failed during cancellation")
 
     async def _close_kernels(self) -> None:
         results = await asyncio.gather(

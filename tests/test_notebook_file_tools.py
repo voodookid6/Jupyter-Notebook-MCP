@@ -2,6 +2,7 @@ import asyncio
 import json
 from dataclasses import asdict
 from os import utime
+from threading import Event
 from unittest.mock import patch
 
 from fastmcp import Client
@@ -12,12 +13,14 @@ from jupyter_notebook_mcp._notebook_store import (
     DEFAULT_MAX_OUTPUT_CHARS,
     CellTarget,
     NotebookWriter,
+    create_notebook_file,
     notebook_format,
+    notebook_lock,
     open_notebook_for_execution,
 )
 from jupyter_notebook_mcp.server import mcp
 from tests._support import NotebookTestCase, call_cell, call_tool_as, write_notebook
-from jupyter_notebook_mcp.notebook_file_tools import MovedCell
+from jupyter_notebook_mcp.notebook_file_tools import MovedCell, clear_output, read_cell
 
 
 class NotebookFileToolTests(NotebookTestCase):
@@ -448,6 +451,66 @@ class NotebookFileToolTests(NotebookTestCase):
         assert isinstance(error, TextContent)
         self.assertIn("Notebook changed on disk", error.text)
         self.assertEqual(self.path.read_bytes(), external_contents)
+
+    async def test_notebook_writes_hold_the_lock_until_finished_after_direct_cancellation(self) -> None:
+        loop = asyncio.get_running_loop()
+        write = notebook_format.write
+        for operation in ("create", "edit", "execute"):
+            with self.subTest(operation=operation):
+                path = (self.directory / f"{operation}.ipynb").resolve()
+                if operation != "create":
+                    write_notebook(path)
+
+                write_started = asyncio.Event()
+                reader_started = asyncio.Event()
+                release_write = Event()
+
+                def pause_write(notebook: NotebookNode, stream: NotebookWriter) -> None:
+                    loop.call_soon_threadsafe(write_started.set)
+                    if not release_write.wait(timeout=5):
+                        raise TimeoutError("Test did not release the notebook writer")
+                    write(notebook, stream)
+
+                async def save() -> None:
+                    if operation == "create":
+                        await create_notebook_file(str(path))
+                        return
+                    original = await read_cell(str(path), index=0)
+                    if operation == "edit":
+                        await clear_output(str(path), original.content_hash, index=0)
+                    else:
+                        target = CellTarget(original.content_hash, index=0)
+                        async with open_notebook_for_execution(str(path), [target]) as (_, _, selected):
+                            selected[0]["outputs"] = []
+
+                async def read_after_save() -> bytes:
+                    reader_started.set()
+                    async with notebook_lock(path):
+                        return path.read_bytes()
+
+                with patch.object(notebook_format, "write", side_effect=pause_write):
+                    async with asyncio.TaskGroup() as tasks:
+                        writer = tasks.create_task(save())
+                        try:
+                            await asyncio.wait_for(write_started.wait(), timeout=5)
+                            reader = tasks.create_task(read_after_save())
+                            await reader_started.wait()
+                            writer.cancel("first cancellation")
+                            await asyncio.sleep(0)
+                            writer.cancel("second cancellation")
+                            await asyncio.sleep(0)
+                            self.assertFalse(writer.done())
+                            self.assertFalse(reader.done())
+                        finally:
+                            release_write.set()
+
+                with self.assertRaisesRegex(asyncio.CancelledError, "first cancellation"):
+                    writer.result()
+                cells = json.loads(reader.result())["cells"]
+                if operation == "create":
+                    self.assertEqual(cells, [])
+                else:
+                    self.assertEqual(cells[0]["outputs"], [])
 
     async def test_execution_context_preserves_the_error_if_the_final_save_fails(self) -> None:
         async with Client(mcp) as client:

@@ -1,4 +1,5 @@
-from asyncio import CancelledError, Lock
+import logging
+from asyncio import CancelledError, Lock, create_task
 from base64 import urlsafe_b64encode
 from collections.abc import AsyncGenerator, Sequence
 from contextlib import asynccontextmanager
@@ -16,9 +17,10 @@ from uuid import NAMESPACE_URL, uuid5
 from weakref import WeakValueDictionary
 
 import nbformat
-from anyio import CancelScope
 from anyio.to_thread import run_sync
 from nbformat import NotebookNode
+
+from ._async_utils import wait_for_task
 
 
 class NotebookFormatV4(Protocol):
@@ -46,6 +48,7 @@ class NotebookFormat(Protocol):
 
 # nbformat exposes these functions with partially typed signatures.
 notebook_format = cast(NotebookFormat, nbformat)
+_logger = logging.getLogger(__name__)
 _notebook_locks: WeakValueDictionary[Path, Lock] = WeakValueDictionary()
 CellType = Literal["code", "markdown", "raw"]
 CELL_URI_TEMPLATE = "notebook://notebooks/{path}/cells/{cell_id}"
@@ -135,6 +138,11 @@ def _save_notebook(path: Path, notebook: NotebookNode, original_mtime_ns: int | 
             temp_path.unlink(missing_ok=True)
 
 
+async def _write_notebook(path: Path, notebook: NotebookNode, original_mtime_ns: int | None) -> None:
+    task = create_task(run_sync(_save_notebook, path, notebook, original_mtime_ns))
+    await wait_for_task(task, logger=_logger, failure_message=f"Notebook write failed during cancellation: {path}")
+
+
 @asynccontextmanager
 async def _locked_notebook(path: str) -> AsyncGenerator[tuple[Path, NotebookNode, int], None]:
     notebook_path = await run_sync(Path(path).resolve)
@@ -151,7 +159,7 @@ async def open_notebook(
     async with _locked_notebook(path) as (notebook_path, notebook, original_mtime_ns):
         yield notebook_path, notebook
         if write:
-            await run_sync(_save_notebook, notebook_path, notebook, original_mtime_ns)
+            await _write_notebook(notebook_path, notebook, original_mtime_ns)
 
 
 @asynccontextmanager
@@ -172,8 +180,7 @@ async def open_notebook_for_execution(
             raise
         finally:
             try:
-                with CancelScope(shield=True):
-                    await run_sync(_save_notebook, notebook_path, notebook, original_mtime_ns)
+                await _write_notebook(notebook_path, notebook, original_mtime_ns)
             except (Exception, CancelledError) as save_error:
                 if execution_error is None or isinstance(execution_error, GeneratorExit):
                     raise
@@ -356,5 +363,5 @@ async def create_notebook_file(path: str) -> Path:
     parent = await run_sync(requested_path.parent.resolve)
     notebook_path = parent / requested_path.name
     async with notebook_lock(notebook_path):
-        await run_sync(_save_notebook, notebook_path, notebook_format.v4.new_notebook(), None)
+        await _write_notebook(notebook_path, notebook_format.v4.new_notebook(), None)
     return notebook_path

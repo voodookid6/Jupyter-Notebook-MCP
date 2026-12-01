@@ -9,6 +9,7 @@ from hashlib import blake2s
 from json import JSONEncoder
 from os import fstat
 from pathlib import Path
+from shutil import copymode
 from tempfile import NamedTemporaryFile
 from time import sleep
 from typing import Any, Literal, Optional, Protocol, cast
@@ -127,6 +128,9 @@ def _save_notebook(path: Path, notebook: NotebookNode, original_mtime_ns: int | 
             if not unchanged:
                 raise ValueError("Notebook changed on disk. Read it again before retrying.")
             try:
+                if path.exists():
+                    copymode(path, temp_path)
+
                 temp_path.replace(path)
                 break
             except PermissionError as error:

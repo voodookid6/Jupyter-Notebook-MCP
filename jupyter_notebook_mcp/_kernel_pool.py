@@ -22,6 +22,7 @@ _PYTHON_SETTING = "JUPYTER_NOTEBOOK_MCP_PYTHON_EXECUTABLE"
 
 class _KernelManager(Protocol):
     async def is_alive(self) -> bool: ...
+    async def interrupt_kernel(self) -> None: ...
     async def shutdown_kernel(self, *, now: bool) -> None: ...
     async def cleanup_resources(self) -> None: ...
 
@@ -186,6 +187,21 @@ class KernelPool:
             await kernel.manager.shutdown_kernel(now=True)
         else:
             await kernel.manager.cleanup_resources()
+        return True
+
+    async def interrupt(self, path: Path) -> bool:
+        """Interrupt the notebook's running kernel without stopping it.
+
+        Sends an interrupt through the kernel manager so nbclient records the
+        interruption as a cell error. Returns true if a kernel was interrupted,
+        false if none is running.
+        """
+        kernel = self._kernels.get(path)
+        if kernel is None:
+            return False
+        if not await kernel.manager.is_alive():
+            return False
+        await kernel.manager.interrupt_kernel()
         return True
 
     async def close(self) -> None:

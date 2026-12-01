@@ -6,7 +6,12 @@ from fastmcp.resources import ResourceSecurity
 
 from ._kernel_pool import kernel_lifespan
 from ._notebook_store import CELL_URI_TEMPLATE
-from .notebook_cell_executions import execute_cell, execute_cells, stop_kernel
+from .notebook_cell_executions import (
+    execute_cell,
+    execute_cells,
+    interrupt_kernel,
+    stop_kernel,
+)
 from .notebook_file_tools import (
     add_cell,
     create_notebook,
@@ -37,6 +42,7 @@ mcp.tool(execute_cells, output_schema={
     "required": ["result"],
     "x-fastmcp-wrap-result": True,
 })
+mcp.tool(interrupt_kernel)
 mcp.tool(stop_kernel)
 
 

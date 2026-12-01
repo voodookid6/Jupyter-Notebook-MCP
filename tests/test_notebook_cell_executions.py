@@ -12,8 +12,9 @@ from mcp.types import TextContent
 from nbclient import NotebookClient
 from nbformat import NotebookNode
 
+from jupyter_notebook_mcp.notebook_cell_executions import ExecutedCell
 from jupyter_notebook_mcp.server import mcp
-from tests._support import NotebookTestCase, call_cell, write_notebook
+from tests._support import NotebookTestCase, call_cell, call_tool_as, write_notebook
 
 
 class NotebookExecutionTests(NotebookTestCase):
@@ -277,3 +278,126 @@ class NotebookExecutionTests(NotebookTestCase):
             saved = await call_cell(client, "read_cell", self.path, index=0, include_outputs=True)
             self.assertEqual(saved.cell, third["cell"])
             self.assertEqual(saved.content_hash, reader.content_hash)
+
+    async def test_interrupt_kernel_returns_false_with_no_kernel(self) -> None:
+        path_arg = {"path": str(self.path)}
+        async with Client(mcp) as client:
+            interrupted = await client.call_tool("interrupt_kernel", path_arg)
+            self.assertEqual(interrupted.structured_content, {"interrupted": False})
+
+    async def test_interrupt_kernel_interrupts_running_kernel(self) -> None:
+        async with Client(mcp) as client:
+            cell = await call_cell(
+                client, "read_cell", self.path, index=0,
+            )
+
+            # Initialize the kernel and establish persistent state.
+            edited = await call_cell(
+                client, "edit_cell", self.path,
+                cell_id=cell.cell_id,
+                source="sentinel = 12345",
+                content_hash=cell.content_hash,
+            )
+
+            initialized = await call_tool_as(
+                client, "execute_cell", self.path,
+                cell_id=edited.cell_id,
+                content_hash=edited.content_hash,
+                result_type=ExecutedCell
+            )
+
+            started = self.directory / "interrupt-cell-started"
+            edited = await call_cell(
+                client, "edit_cell", self.path,
+                cell_id=initialized.cell_id,
+                source=(
+                    "from pathlib import Path\n"
+                    f"Path({str(started)!r}).touch()\n"
+                    "while True:\n"
+                    "    pass"
+                ),
+                content_hash=initialized.content_hash,
+            )
+
+            async with asyncio.TaskGroup() as tasks:
+                execute_task = tasks.create_task(
+                    client.call_tool(
+                        "execute_cell",
+                        {
+                            "path": str(self.path),
+                            "cell_id": edited.cell_id,
+                            "content_hash": edited.content_hash,
+                            "timeout": 30,
+                        },
+                    )
+                )
+
+                async with asyncio.timeout(10):
+                    while not started.is_file():
+                        if execute_task.done():
+                            await execute_task
+                            self.fail("Cell execution completed before writing the start marker")
+                        await asyncio.sleep(0.05)
+
+                interrupted = await asyncio.wait_for(
+                    client.call_tool("interrupt_kernel", {"path": str(self.path)}),
+                    timeout=5,
+                )
+                self.assertEqual(interrupted.structured_content, {"interrupted": True})
+                result = await asyncio.wait_for(execute_task, timeout=10)
+
+            assert result.structured_content is not None
+
+            outputs = result.structured_content["cell"]["outputs"]
+
+            self.assertTrue(
+                any(
+                    output.get("ename") == "KeyboardInterrupt"
+                    for output in outputs
+                ),
+                f"Expected KeyboardInterrupt, got {outputs!r}",
+            )
+
+            self.assertFalse(
+                result.structured_content["fresh_kernel"],
+            )
+
+            # Read the updated cell to obtain its current content hash.
+            cell = await call_cell(
+                client, "read_cell", self.path, index=0,
+            )
+
+            # Verify that the original kernel and its state survived.
+            edited = await call_cell(
+                client, "edit_cell", self.path,
+                cell_id=cell.cell_id,
+                source="print(sentinel)",
+                content_hash=cell.content_hash,
+            )
+
+            result = await client.call_tool(
+                "execute_cell",
+                {
+                    "path": str(self.path),
+                    "cell_id": edited.cell_id,
+                    "content_hash": edited.content_hash,
+                },
+            )
+
+            assert result.structured_content is not None
+
+            self.assertFalse(
+                result.structured_content["fresh_kernel"],
+                "Kernel was restarted after interruption",
+            )
+
+            outputs = result.structured_content["cell"]["outputs"]
+
+            self.assertTrue(
+                any(
+                    output.get("output_type") == "stream"
+                    and "12345" in output.get("text", "")
+                    for output in outputs
+                ),
+                f"Kernel state was not preserved: {outputs!r}",
+            )

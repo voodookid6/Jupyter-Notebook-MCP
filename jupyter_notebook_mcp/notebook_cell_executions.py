@@ -31,6 +31,11 @@ class StoppedKernel:
     stopped: bool
 
 
+@dataclass(frozen=True)
+class InterruptedKernel:
+    interrupted: bool
+
+
 async def execute_cell(
     ctx: Context,
     path: str,
@@ -128,3 +133,21 @@ async def stop_kernel(ctx: Context, path: str) -> StoppedKernel:
     pool = cast(KernelPool, ctx.lifespan_context["kernels"])
     async with notebook_lock(notebook_path):
         return StoppedKernel(await pool.stop(notebook_path))
+
+
+async def interrupt_kernel(ctx: Context, path: str) -> InterruptedKernel:
+    """Interrupt the notebook's running kernel without stopping it.
+
+    Sends a SIGINT-style interrupt so the currently executing cell stops.
+    Variables and imports are preserved.
+
+    Args:
+        path: Path to the notebook whose kernel should interrupt.
+
+    Returns:
+        A result with `interrupted` set to true if a kernel was interrupted.
+    """
+    notebook_path = await run_sync(Path(path).resolve)
+    validate_notebook_path(notebook_path)
+    pool = cast(KernelPool, ctx.lifespan_context["kernels"])
+    return InterruptedKernel(await pool.interrupt(notebook_path))

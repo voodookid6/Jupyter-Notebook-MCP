@@ -18,6 +18,7 @@ Cell tools take an existing `.ipynb` path on the server.
 | `execute_cell` | Execute a code cell by `index` or `cell_id`. Requires `content_hash` and accepts `timeout` in seconds. Returns the saved outputs and `fresh_kernel`. |
 | `execute_cells` | Execute a batch in request order on one kernel. Each item in `targets` needs an `index` or `cell_id` and a matching `content_hash`. One `timeout` applies to each cell. Returns saved outputs and `fresh_kernel` for each cell. |
 | `stop_kernel` | Stop the notebook's kernel. Returns whether a kernel was stopped. |
+| `interrupt_kernel` | Interrupt the notebook's running kernel without stopping it. Returns whether a kernel was interrupted. |
 
 Indices are zero-based. Read, add, and edit results include the cell, its index, its ID, its type, a
 22-character `content_hash`, and an MCP resource URI. Edit results additionally include a `diff` of old vs new source. The `notebook://notebooks/{path}/cells/{cell_id}`

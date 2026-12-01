@@ -40,9 +40,7 @@ def write_notebook(
 
 
 async def call_cell(client: Client[Transport], name: str, path: Path, **args: str | int | bool) -> CellResult:
-    result = await client.call_tool(name, {"path": str(path), **args})
-    assert result.structured_content is not None
-    return CellResult(**result.structured_content)
+    return await call_tool_as(client, name, path, CellResult, **args)
 
 
 async def call_tool_as(

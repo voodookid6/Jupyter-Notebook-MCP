@@ -11,6 +11,7 @@ from .notebook_file_tools import (
     add_cell,
     create_notebook,
     edit_cell,
+    move_cell,
     read_cell,
     read_cells,
     remove_cell,
@@ -24,6 +25,7 @@ mcp.tool(read_cell)
 mcp.tool(read_cells)
 mcp.tool(add_cell)
 mcp.tool(edit_cell)
+mcp.tool(move_cell)
 mcp.tool(remove_cell)
 mcp.tool(remove_cells)
 executed_cell_schema = mcp.add_tool(execute_cell).output_schema

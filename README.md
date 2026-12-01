@@ -11,7 +11,8 @@ Cell tools take an existing `.ipynb` path on the server.
 | `read_cell` | Read a cell by `index` or `cell_id`. Set `include_outputs: true` to include stored outputs. |
 | `read_cells` | Read cells in request order by `indices` or `cell_ids`. Set `include_outputs: true` to include stored outputs. |
 | `add_cell` | Insert a code, Markdown, or raw cell before `index` or `cell_id`. Omit both to append. |
-| `edit_cell` | Replace the source of a cell selected by `index` or `cell_id`. Requires `content_hash`. |
+| `edit_cell` | Replace the source of a cell selected by `index` or `cell_id`. Requires `content_hash`. Returns a `diff`. |
+| `move_cell` | Move a cell selected by `index` or `cell_id` to `new_index`. Requires `content_hash`. Returns old and new indices. |
 | `remove_cell` | Delete a cell selected by `index` or `cell_id`. Requires `content_hash` and returns the cell's former index and ID. |
 | `remove_cells` | Delete a batch in one save. Each item in `targets` needs an `index` or `cell_id` and a matching `content_hash`. A failed check cancels the batch. |
 | `execute_cell` | Execute a code cell by `index` or `cell_id`. Requires `content_hash` and accepts `timeout` in seconds. Returns the saved outputs and `fresh_kernel`. |

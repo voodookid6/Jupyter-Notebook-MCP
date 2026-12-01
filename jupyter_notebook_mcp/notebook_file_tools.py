@@ -34,6 +34,13 @@ class RemovedCell:
     cell_id: str
 
 
+@dataclass(frozen=True)
+class MovedCell:
+    old_index: int
+    new_index: int
+    cell_id: str
+
+
 async def create_notebook(path: str) -> CreatedNotebook:
     """Create an empty Jupyter notebook and return its absolute path.
 
@@ -178,6 +185,37 @@ async def edit_cell(
             )
         )
         return cell_result(notebook_path, position, cell, diff=diff)
+
+
+async def move_cell(
+    path: str,
+    content_hash: str,
+    new_index: int,
+    index: int | None = None,
+    cell_id: str | None = None,
+) -> MovedCell:
+    """Move one cell to a new position and save the notebook.
+
+    Provide exactly one of `index` or `cell_id` and the current source hash.
+    The result contains the cell's ID and its former and new indices.
+
+    Args:
+        path: Path to an existing .ipynb file on the server.
+        content_hash: Hash of the cell source your move is based on.
+        new_index: Zero-based position to move the cell to.
+        index: Zero-based position of the cell to move.
+        cell_id: ID of the cell to move, as returned by a previous tool call.
+
+    Returns:
+        The moved cell's ID, old index, and new index.
+    """
+    async with open_cells(path, write=True) as (notebook_path, cells):
+        position = checked_cell_index(cells, index, cell_id, content_hash)
+        if not 0 <= new_index <= len(cells):
+            raise ValueError(f"Cell index out of range: {new_index}")
+        cell = cells.pop(position)
+        cells.insert(new_index, cell)
+        return MovedCell(position, new_index, cast(str, cell["id"]))
 
 
 async def remove_cell(

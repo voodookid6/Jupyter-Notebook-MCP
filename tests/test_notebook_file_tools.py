@@ -10,7 +10,8 @@ from nbformat import NotebookNode
 
 from jupyter_notebook_mcp._notebook_store import NotebookWriter, notebook_format
 from jupyter_notebook_mcp.server import mcp
-from tests._support import NotebookTestCase, call_cell, write_notebook
+from tests._support import NotebookTestCase, call_cell, call_tool_as, write_notebook
+from jupyter_notebook_mcp.notebook_file_tools import MovedCell
 
 
 class NotebookFileToolTests(NotebookTestCase):
@@ -127,6 +128,67 @@ class NotebookFileToolTests(NotebookTestCase):
             self.assertIn("-print(1)", edited.diff)
             self.assertIn("+print(2)", edited.diff)
             self.assertIn("+print(3)", edited.diff)
+
+    async def test_move_cell_returns_old_and_new_index(self) -> None:
+        async with Client(mcp) as client:
+            first = await call_cell(client, "read_cell", self.path, index=0)
+            second = await call_cell(client, "add_cell", self.path, source="print(2)")
+            third = await call_cell(client, "add_cell", self.path, source="print(3)")
+
+            moved = await call_tool_as(
+                client, "move_cell", self.path, MovedCell,
+                index=0,
+                content_hash=first.content_hash,
+                new_index=2,
+            )
+
+            self.assertEqual(moved.old_index, 0)
+            self.assertEqual(moved.new_index, 2)
+            self.assertEqual(moved.cell_id, first.cell_id)
+
+            remaining = await call_cell(client, "read_cell", self.path, index=0)
+            self.assertEqual(remaining.cell_id, second.cell_id)
+            self.assertEqual((await call_cell(client, "read_cell", self.path, index=2)).cell_id, first.cell_id)
+
+    async def test_move_cell_by_id(self) -> None:
+        async with Client(mcp) as client:
+            first = await call_cell(client, "read_cell", self.path, index=0)
+            second = await call_cell(client, "add_cell", self.path, source="print(2)")
+            moved = await call_tool_as(
+                client, "move_cell", self.path, MovedCell,
+                cell_id=second.cell_id,
+                content_hash=second.content_hash,
+                new_index=0,
+            )
+            self.assertEqual(moved.old_index, 1)
+            self.assertEqual(moved.new_index, 0)
+            self.assertEqual(moved.cell_id, second.cell_id)
+
+            top = await call_cell(client, "read_cell", self.path, index=0)
+            self.assertEqual(top.cell_id, second.cell_id)
+
+    async def test_move_cell_rejects_stale_hash_and_out_of_range(self) -> None:
+        async with Client(mcp) as client:
+            original = await call_cell(client, "read_cell", self.path, index=0)
+            second = await call_cell(client, "add_cell", self.path, source="print(2)")
+
+            stale = await client.call_tool(
+                "move_cell",
+                {"path": str(self.path), "index": 0, "content_hash": "stale", "new_index": 1},
+                raise_on_error=False,
+            )
+            self.assertTrue(stale.is_error)
+
+            out_of_range = await client.call_tool(
+                "move_cell",
+                {"path": str(self.path), "index": 0, "content_hash": second.content_hash, "new_index": 5},
+                raise_on_error=False,
+            )
+            self.assertTrue(out_of_range.is_error)
+
+            # unchanged
+            self.assertEqual(await call_cell(client, "read_cell", self.path, index=0), original)
+            self.assertEqual(await call_cell(client, "read_cell", self.path, index=1), second)
 
     async def test_concurrent_edits_of_the_same_version_only_save_once(self) -> None:
         async with Client(mcp) as client:

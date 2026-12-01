@@ -25,7 +25,8 @@ class NotebookStdioTests(NotebookTestCase):
                 {tool.name for tool in tools},
                 {
                     "create_notebook", "read_cell", "read_cells", "add_cell", "edit_cell",
-                    "remove_cell", "remove_cells", "execute_cell", "execute_cells", "stop_kernel",
+                    "move_cell", "remove_cell", "remove_cells", "execute_cell",
+                    "execute_cells", "stop_kernel",
                 },
             )
             templates = await client.list_resource_templates()

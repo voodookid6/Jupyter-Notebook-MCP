@@ -10,8 +10,10 @@ from fastmcp import Client
 from fastmcp.client.transports import ClientTransport
 
 from jupyter_notebook_mcp._notebook_store import CellResult
+from jupyter_notebook_mcp.notebook_file_tools import MovedCell
 
 Transport = TypeVar("Transport", bound=ClientTransport)
+ResultT = TypeVar("ResultT", bound=object)
 
 
 def write_notebook(
@@ -41,6 +43,18 @@ async def call_cell(client: Client[Transport], name: str, path: Path, **args: st
     result = await client.call_tool(name, {"path": str(path), **args})
     assert result.structured_content is not None
     return CellResult(**result.structured_content)
+
+
+async def call_tool_as(
+    client: Client[Transport],
+    name: str,
+    path: Path,
+    result_type: type[ResultT],
+    **args: str | int | bool,
+) -> ResultT:
+    result = await client.call_tool(name, {"path": str(path), **args})
+    assert result.structured_content is not None
+    return result_type(**result.structured_content)
 
 
 class NotebookTestCase(IsolatedAsyncioTestCase):

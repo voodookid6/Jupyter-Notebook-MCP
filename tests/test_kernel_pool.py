@@ -91,6 +91,51 @@ class KernelCleanupTests(IsolatedAsyncioTestCase):
             self.manager.shutdown_kernel.assert_awaited_once_with(now=True)
             self.assertFalse(await pool.stop(self.path))
 
+    async def test_idle_kernel_expires_after_an_interrupted_acquisition(self) -> None:
+        for interruption in ("error", "cancellation"):
+            with self.subTest(interruption=interruption):
+                checking = asyncio.Event()
+                shut_down = asyncio.Event()
+
+                async def check_liveness() -> bool:
+                    self.manager.is_alive.side_effect = None
+                    checking.set()
+                    if interruption == "error":
+                        raise RuntimeError("liveness check failed")
+                    await asyncio.Future()
+                    return True
+
+                async def shutdown(*, now: bool) -> None:
+                    shut_down.set()
+
+                self.manager.shutdown_kernel.side_effect = shutdown
+                with patch.dict("os.environ", {"JUPYTER_NOTEBOOK_MCP_KERNEL_IDLE_TIMEOUT_SECONDS": "0.1"}):
+                    async with asyncio.TaskGroup() as tasks:
+                        pool = KernelPool(tasks)
+
+                        async def acquire() -> None:
+                            async with pool.use_kernel(self.path, self.notebook):
+                                self.fail("Acquisition should have been interrupted")
+
+                        try:
+                            async with pool.use_kernel(self.path, self.notebook):
+                                pass
+                            self.manager.is_alive.side_effect = check_liveness
+                            if interruption == "error":
+                                with self.assertRaisesRegex(RuntimeError, "liveness check failed"):
+                                    await acquire()
+                            else:
+                                acquisition = tasks.create_task(acquire())
+                                await asyncio.wait_for(checking.wait(), timeout=5)
+                                acquisition.cancel()
+                                with self.assertRaises(asyncio.CancelledError):
+                                    await acquisition
+
+                            await asyncio.wait_for(shut_down.wait(), timeout=5)
+                            self.assertFalse(await pool.stop(self.path))
+                        finally:
+                            await pool.close()
+
     async def test_cleanup_failure_preserves_the_startup_or_execution_error(self) -> None:
         for stage in ("startup", "execution"):
             with self.subTest(stage=stage):

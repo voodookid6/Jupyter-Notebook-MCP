@@ -145,8 +145,8 @@ class KernelPool:
             if kernel.shutdown_task is None:
                 if requested is not None and requested != kernel.executable:
                     raise ValueError("Stop the notebook's kernel before changing python_executable")
-                self._cancel_idle(kernel)
                 if await kernel.manager.is_alive() and kernel.shutdown_task is None:
+                    self._cancel_idle(kernel)
                     return kernel, False
             await self.stop(path)
 

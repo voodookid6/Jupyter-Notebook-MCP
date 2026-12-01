@@ -425,12 +425,20 @@ class NotebookFileToolTests(NotebookTestCase):
             )
             self.assertTrue(stale.is_error)
 
-            out_of_range = await client.call_tool(
-                "move_cell",
-                {"path": str(self.path), "index": 0, "content_hash": second.content_hash, "new_index": 5},
-                raise_on_error=False,
-            )
-            self.assertTrue(out_of_range.is_error)
+            for new_index in (-1, 2, 5):
+                with self.subTest(new_index=new_index):
+                    out_of_range = await client.call_tool(
+                        "move_cell",
+                        {
+                            "path": str(self.path), "index": 0,
+                            "content_hash": original.content_hash, "new_index": new_index,
+                        },
+                        raise_on_error=False,
+                    )
+                    self.assertTrue(out_of_range.is_error)
+                    [error] = out_of_range.content
+                    assert isinstance(error, TextContent)
+                    self.assertIn(f"Cell index out of range: {new_index}", error.text)
 
             # unchanged
             self.assertEqual(await call_cell(client, "read_cell", self.path, index=0), original)

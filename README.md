@@ -16,7 +16,7 @@ Cell tools take an existing `.ipynb` path on the server.
 | `edit_cell` | Replace the source of a cell selected by `index` or `cell_id`. Requires `content_hash`. Returns a `diff`. |
 | `clear_output` | Clear one code cell's saved outputs and execution count by `index` or `cell_id`. Requires its current `content_hash`. |
 | `clear_outputs` | Clear saved outputs and execution counts from multiple code cells in one save. Each item in `targets` needs an `index` or `cell_id` and a matching `content_hash`. |
-| `move_cell` | Move a cell selected by `index` or `cell_id` to `new_index`. Requires `content_hash`. Returns old and new indices. |
+| `move_cell` | Move a cell selected by `index` or `cell_id` to its final zero-based `new_index`, from 0 through the cell count minus 1. Requires `content_hash`. Returns old and new indices. |
 | `remove_cell` | Delete a cell selected by `index` or `cell_id`. Requires `content_hash` and returns the cell's former index and ID. |
 | `remove_cells` | Delete a batch in one save. Each item in `targets` needs an `index` or `cell_id` and a matching `content_hash`. A failed check cancels the batch. |
 | `execute_cell` | Execute a code cell by `index` or `cell_id`. Requires `content_hash` and accepts `timeout` in seconds. Returns the saved outputs and `fresh_kernel`. |

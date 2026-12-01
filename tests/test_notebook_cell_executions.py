@@ -373,6 +373,15 @@ class NotebookExecutionTests(NotebookTestCase):
 
     async def test_execute_cells_stops_after_the_first_cell_error_by_default(self) -> None:
         write_notebook(self.path, source="print('ran')", output="old output\n")
+        execute_cell = NotebookClient.async_execute_cell
+
+        async def append_late_output(client: NotebookClient, cell: NotebookNode, index: int) -> NotebookNode:
+            try:
+                return await execute_cell(client, cell, index)
+            finally:
+                if cell.outputs and cell.outputs[-1]["output_type"] == "error":
+                    cell.outputs.append(NotebookNode(output_type="stream", name="stdout", text="after error\n"))
+
         async with Client(mcp) as client:
             first = await call_cell(client, "read_cell", self.path, index=0)
             failing = await call_cell(
@@ -382,19 +391,22 @@ class NotebookExecutionTests(NotebookTestCase):
             later = await call_cell(client, "add_cell", self.path, source="print('should not run')")
             before = await call_cell(client, "read_cell", self.path, cell_id=later.cell_id, include_outputs=True)
 
-            executed = await client.call_tool("execute_cells", {
-                "path": str(self.path),
-                "targets": [
-                    {"cell_id": cell.cell_id, "content_hash": cell.content_hash}
-                    for cell in (first, failing, later)
-                ],
-            })
+            with patch.object(NotebookClient, "async_execute_cell", new=append_late_output):
+                executed = await client.call_tool("execute_cells", {
+                    "path": str(self.path),
+                    "targets": [
+                        {"cell_id": cell.cell_id, "content_hash": cell.content_hash}
+                        for cell in (first, failing, later)
+                    ],
+                })
             assert executed.structured_content is not None
             succeeded, failed = executed.structured_content["result"]
             self.assertEqual([succeeded["cell_id"], failed["cell_id"]], [first.cell_id, failing.cell_id])
             self.assertEqual(succeeded["cell"]["outputs"][0]["text"], "ran\n")
             self.assertEqual(failed["cell"]["outputs"][0]["text"], "before error\n")
-            self.assertEqual(failed["cell"]["outputs"][-1]["ename"], "ValueError")
+            self.assertIs(failed["skipped"], False)
+            self.assertEqual(failed["cell"]["outputs"][-2]["ename"], "ValueError")
+            self.assertEqual(failed["cell"]["outputs"][-1]["text"], "after error\n")
             for result in (succeeded, failed):
                 saved = await call_cell(
                     client, "read_cell", self.path, cell_id=result["cell_id"], include_outputs=True,

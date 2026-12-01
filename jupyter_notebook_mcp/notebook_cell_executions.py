@@ -5,7 +5,7 @@ from typing import cast
 
 from anyio.to_thread import run_sync
 from fastmcp import Context
-from nbformat import NotebookNode
+from nbclient.exceptions import CellExecutionError
 
 from ._kernel_pool import KernelPool
 from ._notebook_store import (
@@ -84,8 +84,8 @@ async def execute_cells(
 
     Every target must select a distinct code cell by `index` or `cell_id` and
     supply its current `content_hash`. The server checks the whole batch before
-    running any code. By default, the batch ends when a cell's final output is
-    an error. A timeout ends the batch and stops the kernel. The notebook is
+    running any code. By default, the batch ends when the kernel reports a cell
+    error. A timeout ends the batch and stops the kernel. The notebook is
     saved once at the end, including outputs collected before a failure.
 
     Args:
@@ -109,11 +109,15 @@ async def execute_cells(
             client.timeout = timeout
             for offset, (index, cell) in enumerate(selected.items()):
                 previous_outputs = cell.get("outputs")
-                executed = await client.async_execute_cell(cell, index)
-                outputs = cast(list[NotebookNode] | None, executed.get("outputs"))
+                try:
+                    executed = await client.async_execute_cell(cell, index)
+                    failed = False
+                except CellExecutionError:
+                    # NBClient has already collected the outputs on the input cell.
+                    executed = cell
+                    failed = True
                 # NBClient replaces outputs only when the cell runs.
-                skipped = outputs is previous_outputs
-                failed = bool(not skipped and outputs and outputs[-1]["output_type"] == "error")
+                skipped = not failed and executed.get("outputs") is previous_outputs
                 result = cell_result(notebook_path, index, executed, include_outputs=True)
                 yield ExecutedCell(
                     result.index, result.cell_id, result.cell_type, result.cell,

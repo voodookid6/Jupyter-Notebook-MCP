@@ -82,7 +82,7 @@ class _NotebookClient(NotebookClient):
         super().__init__(
             notebook,
             km=manager,
-            allow_errors=True,
+            force_raise_errors=True,
             record_timing=False,
             on_cell_execute=self._clear_replaced_displays,
         )

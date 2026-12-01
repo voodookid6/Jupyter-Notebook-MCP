@@ -23,9 +23,11 @@ from .notebook_file_tools import (
     read_cell,
     read_cells,
     remove_cell,
-    remove_cells,
-    search_cells,
+    remove_cells
 )
+
+from ._cell_search import search_cells
+
 
 
 mcp = FastMCP("jupyter-notebook", lifespan=kernel_lifespan)

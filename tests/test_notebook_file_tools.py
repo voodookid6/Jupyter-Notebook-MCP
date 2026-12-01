@@ -5,10 +5,12 @@ from os import utime
 from threading import Event
 from unittest.mock import patch
 
+
 from fastmcp import Client
 from mcp.types import TextContent
 from nbformat import NotebookNode
 
+from jupyter_notebook_mcp import _cell_search
 from jupyter_notebook_mcp._notebook_store import (
     DEFAULT_MAX_OUTPUT_CHARS,
     CellTarget,
@@ -139,6 +141,41 @@ class NotebookFileToolTests(NotebookTestCase):
             [error] = invalid.content
             assert isinstance(error, TextContent)
             self.assertIn("Invalid regular expression", error.text)
+
+    async def test_slow_search_times_out_without_blocking_notebook_reads(self) -> None:
+        write_notebook(self.path, source="a" * 28 + "!")
+        worker_started = asyncio.Event()
+        workers: list[asyncio.subprocess.Process] = []
+
+        async def start_worker(*args, **kwargs) -> asyncio.subprocess.Process:
+            process = await asyncio.create_subprocess_exec(*args, **kwargs)
+            workers.append(process)
+            worker_started.set()
+            return process
+
+        async with Client(mcp) as client:
+            with (
+                patch.object(_cell_search, "_SEARCH_TIMEOUT_SECONDS", 2),
+                patch.object(_cell_search, "create_subprocess_exec", side_effect=start_worker),
+            ):
+                async with asyncio.TaskGroup() as tasks:
+                    search = tasks.create_task(client.call_tool(
+                        "search_cells",
+                        {"path": str(self.path), "query": r"^(a+)+$", "regex": True},
+                        raise_on_error=False,
+                    ))
+                    await asyncio.wait_for(worker_started.wait(), timeout=5)
+                    cell = await asyncio.wait_for(call_cell(client, "read_cell", self.path, index=0), timeout=1.5)
+                    self.assertEqual(cell.cell_id, "existing")
+                    self.assertFalse(search.done())
+
+            result = search.result()
+            self.assertTrue(result.is_error)
+            [error] = result.content
+            assert isinstance(error, TextContent)
+            self.assertIn("Notebook search timed out", error.text)
+            [worker] = workers
+            self.assertIsNotNone(worker.returncode)
 
     async def test_search_cells_can_search_a_subset_by_index_or_id(self) -> None:
         write_notebook(self.path, source="needle in first cell")

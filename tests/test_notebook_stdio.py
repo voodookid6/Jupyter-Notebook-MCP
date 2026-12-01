@@ -31,6 +31,10 @@ class NotebookStdioTests(NotebookTestCase):
             )
             overview = await client.call_tool("notebook_overview", {"path": str(self.path)})
             self.assertEqual(overview.structured_content, {"cell_count": 1, "headings": [], "description": None})
+            search = await client.call_tool("search_cells", {"path": str(self.path), "query": "print"})
+            assert search.structured_content is not None
+            [match] = search.structured_content["matches"]
+            self.assertEqual(match["line"], "print(1)")
             templates = await client.list_resource_templates()
             self.assertEqual(
                 [item.uri_template for item in templates], ["notebook://notebooks/{path}/cells/{cell_id}"]

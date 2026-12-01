@@ -1,0 +1,214 @@
+from asyncio import Lock
+from base64 import urlsafe_b64encode
+from collections.abc import AsyncGenerator, Sequence
+from contextlib import asynccontextmanager
+from dataclasses import dataclass
+from hashlib import blake2s
+from os import fstat
+from pathlib import Path
+from tempfile import NamedTemporaryFile
+from time import sleep
+from typing import Literal, Protocol, cast
+from urllib.parse import quote
+from uuid import NAMESPACE_URL, uuid5
+from weakref import WeakValueDictionary
+
+import nbformat
+from anyio.to_thread import run_sync
+from nbformat import NotebookNode
+
+
+class NotebookFormatV4(Protocol):
+    def new_notebook(self) -> NotebookNode: ...
+    def new_code_cell(self, source: str, /) -> NotebookNode: ...
+    def new_markdown_cell(self, source: str, /) -> NotebookNode: ...
+    def new_raw_cell(self, source: str, /) -> NotebookNode: ...
+
+
+class NotebookWriter(Protocol):
+    def write(self, text: str, /) -> int: ...
+
+
+class NotebookFormat(Protocol):
+    @property
+    def NO_CONVERT(self) -> object: ...
+
+    @property
+    def v4(self) -> NotebookFormatV4: ...
+
+    def reads(self, text: str, as_version: object, /) -> NotebookNode: ...
+    def convert(self, notebook: NotebookNode, version: int, /) -> NotebookNode: ...
+    def write(self, notebook: NotebookNode, stream: NotebookWriter, /) -> None: ...
+
+
+# nbformat exposes these functions with partially typed signatures.
+notebook_format = cast(NotebookFormat, nbformat)
+_notebook_locks: WeakValueDictionary[Path, Lock] = WeakValueDictionary()
+CellType = Literal["code", "markdown", "raw"]
+CELL_URI_TEMPLATE = "notebook://notebooks/{path}/cells/{cell_id}"
+
+
+@dataclass(frozen=True)
+class CellResult:
+    index: int
+    cell_id: str
+    cell_type: CellType
+    cell: dict[str, object]
+    uri: str
+    content_hash: str
+
+
+@dataclass(frozen=True)
+class CellTarget:
+    content_hash: str
+    index: int | None = None
+    cell_id: str | None = None
+
+
+def notebook_lock(path: Path) -> Lock:
+    lock = _notebook_locks.get(path)
+    if lock is None:
+        lock = Lock()
+        _notebook_locks[path] = lock
+    return lock
+
+
+def validate_notebook_path(path: Path) -> None:
+    if path.suffix.lower() != ".ipynb":
+        raise ValueError("Expected an .ipynb path")
+
+
+def _load_notebook(path: Path) -> tuple[NotebookNode, int]:
+    validate_notebook_path(path)
+    with path.open(encoding="utf-8") as stream:
+        original_mtime_ns = fstat(stream.fileno()).st_mtime_ns
+        contents = stream.read()
+    notebook = notebook_format.reads(contents, notebook_format.NO_CONVERT)
+    legacy = cast(int, notebook["nbformat"]) < 4
+    notebook = notebook_format.convert(notebook, 4)
+    for index, cell in enumerate(cast(list[NotebookNode], notebook["cells"])):
+        if legacy or "id" not in cell:
+            cell["id"] = uuid5(NAMESPACE_URL, f"{path.as_uri()}#{index}").hex
+    notebook["nbformat_minor"] = max(cast(int, notebook["nbformat_minor"]), 5)
+    return notebook, original_mtime_ns
+
+
+def _save_notebook(path: Path, notebook: NotebookNode, original_mtime_ns: int | None) -> None:
+    temp_path = None
+    try:
+        with NamedTemporaryFile(
+            mode="w", encoding="utf-8", dir=path.parent, delete=False
+        ) as stream:
+            temp_path = Path(stream.name)
+            notebook_format.write(notebook, stream)
+        if original_mtime_ns is None:
+            # Publish the completed file atomically, failing if the name already exists.
+            try:
+                path.hardlink_to(temp_path)
+            except FileExistsError as error:
+                raise ValueError(f"Notebook already exists: {path}") from error
+            return
+        # Concurrent path resolution can briefly hold the destination open on Windows.
+        for attempt in range(4):
+            try:
+                unchanged = path.stat().st_mtime_ns == original_mtime_ns
+            except FileNotFoundError:
+                unchanged = False
+            if not unchanged:
+                raise ValueError("Notebook changed on disk. Read it again before retrying.")
+            try:
+                temp_path.replace(path)
+                break
+            except PermissionError as error:
+                if getattr(error, "winerror", None) not in (5, 32) or attempt == 3:
+                    raise
+                sleep(0.01)
+    finally:
+        if temp_path is not None:
+            temp_path.unlink(missing_ok=True)
+
+
+@asynccontextmanager
+async def open_notebook(
+    path: str, *, write: bool = False
+) -> AsyncGenerator[tuple[Path, NotebookNode], None]:
+    """Hold the notebook lock through the operation and save successful writes."""
+    notebook_path = await run_sync(Path(path).resolve)
+    async with notebook_lock(notebook_path):
+        notebook, original_mtime_ns = await run_sync(_load_notebook, notebook_path)
+        yield notebook_path, notebook
+        if write:
+            await run_sync(_save_notebook, notebook_path, notebook, original_mtime_ns)
+
+
+@asynccontextmanager
+async def open_cells(
+    path: str, *, write: bool = False
+) -> AsyncGenerator[tuple[Path, list[NotebookNode]], None]:
+    async with open_notebook(path, write=write) as (notebook_path, notebook):
+        yield notebook_path, cast(list[NotebookNode], notebook["cells"])
+
+
+def cell_index(
+    cells: Sequence[NotebookNode], index: int | None, cell_id: str | None
+) -> int:
+    if (index is None) == (cell_id is None):
+        raise ValueError("Provide exactly one of index or cell_id")
+    if index is not None:
+        if 0 <= index < len(cells):
+            return index
+        raise ValueError(f"Cell index out of range: {index}")
+    for index, cell in enumerate(cells):
+        if cell["id"] == cell_id:
+            return index
+    raise ValueError(f"Cell ID not found: {cell_id}")
+
+
+def _content_hash(cell: NotebookNode) -> str:
+    source = cast(str, cell["source"])
+    digest = blake2s(source.encode("utf-8"), digest_size=16).digest()
+    return urlsafe_b64encode(digest).decode("ascii").rstrip("=")
+
+
+def checked_cell_index(
+    cells: Sequence[NotebookNode], index: int | None, cell_id: str | None, content_hash: str
+) -> int:
+    position = cell_index(cells, index, cell_id)
+    if content_hash != _content_hash(cells[position]):
+        raise ValueError("Cell version mismatch. Read it again and use the returned content_hash.")
+    return position
+
+
+def checked_cells(cells: Sequence[NotebookNode], targets: Sequence[CellTarget]) -> dict[int, NotebookNode]:
+    if not targets:
+        raise ValueError("Provide at least one cell target")
+    selected: dict[int, NotebookNode] = {}
+    for target in targets:
+        position = checked_cell_index(cells, target.index, target.cell_id, target.content_hash)
+        if position in selected:
+            raise ValueError(f"Cell selected more than once: {position}")
+        selected[position] = cells[position]
+    return selected
+
+
+def cell_result(
+    path: Path, index: int, cell: NotebookNode, *, include_outputs: bool = True
+) -> CellResult:
+    cell_id = cast(str, cell["id"])
+    cell_type = cast(CellType, cell["cell_type"])
+    data = cast(dict[str, object], cell)
+    if not include_outputs and "outputs" in data:
+        data = data.copy()
+        del data["outputs"]
+    uri = CELL_URI_TEMPLATE.format(path=quote(str(path), safe=""), cell_id=quote(cell_id, safe=""))
+    return CellResult(index, cell_id, cell_type, data, uri, _content_hash(cell))
+
+
+async def create_notebook_file(path: str) -> Path:
+    requested_path = Path(path)
+    validate_notebook_path(requested_path)
+    parent = await run_sync(requested_path.parent.resolve)
+    notebook_path = parent / requested_path.name
+    async with notebook_lock(notebook_path):
+        await run_sync(_save_notebook, notebook_path, notebook_format.v4.new_notebook(), None)
+    return notebook_path

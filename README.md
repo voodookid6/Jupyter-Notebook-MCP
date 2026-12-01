@@ -3,26 +3,51 @@
 Run the FastMCP server over stdio with `uv run jupyter-notebook-mcp` from this directory.
 You can also run `uv run python -m jupyter_notebook_mcp`.
 For an MCP client launched elsewhere, use `uv --directory <project-path> run jupyter-notebook-mcp`.
-Pass an existing `.ipynb` path to each tool.
+Cell tools take an existing `.ipynb` path on the server.
 
 | Tool | Behavior |
 | --- | --- |
+| `create_notebook` | Create an empty `.ipynb` in an existing directory and return its absolute path. The filename must be unused. |
 | `read_cell` | Read a cell by `index` or `cell_id`. Set `include_outputs: true` to include stored outputs. |
 | `read_cells` | Read cells in request order by `indices` or `cell_ids`. Set `include_outputs: true` to include stored outputs. |
 | `add_cell` | Insert a code, Markdown, or raw cell before `index` or `cell_id`. Omit both to append. |
 | `edit_cell` | Replace the source of a cell selected by `index` or `cell_id`. Requires `content_hash`. |
 | `remove_cell` | Delete a cell selected by `index` or `cell_id`. Requires `content_hash` and returns the cell's former index and ID. |
 | `remove_cells` | Delete a batch in one save. Each item in `targets` needs an `index` or `cell_id` and a matching `content_hash`. A failed check cancels the batch. |
+| `execute_cell` | Execute a code cell by `index` or `cell_id`. Requires `content_hash` and accepts `timeout` in seconds. Returns the saved outputs and `fresh_kernel`. |
+| `execute_cells` | Execute a batch in request order on one kernel. Each item in `targets` needs an `index` or `cell_id` and a matching `content_hash`. One `timeout` applies to each cell. Returns saved outputs and `fresh_kernel` for each cell. |
+| `stop_kernel` | Stop the notebook's kernel. Returns whether a kernel was stopped. |
 
 Indices are zero-based. Read, add, and edit results include the cell, its index, its ID, its type, a
 22-character `content_hash`, and an MCP resource URI. The `notebook://notebooks/{path}/cells/{cell_id}`
 resource template takes a percent-encoded notebook path and a cell ID. Use the
 returned URI to read a cell with `resources/read`.
 
-Pass the `content_hash` for the cell source your edit or removal is based on. Any MCP
+Pass the `content_hash` for the cell source you intend to edit, remove, or execute. Any MCP
 client can use it while it matches the current source on disk. The hash stays
 the same when outputs, execution counts, or metadata change. If the source
-changes, read it again before editing or removing it. The server checks and saves under the
-per-notebook lock.
+changes, read it again before editing, removing, or executing it. The server checks and saves under the
+per-notebook lock within the server process. Before replacing the file, the server also
+checks the file's modification time against the time recorded at load. If the timestamp
+changed or the file was removed, read the latest notebook before retrying. A save that
+preserves the timestamp or occurs between the check and replacement can still be missed.
+
+Execution starts a kernel on demand and reuses it for the same notebook.
+Each cell gets a 60-second execution timeout by default. A timeout stops the kernel.
+`fresh_kernel` is true when a call starts a kernel. For `execute_cells`, that flag
+appears on the first result only.
+
+Pass `python_executable` to `execute_cell` or `execute_cells` to choose the
+client environment's Python. Use an absolute path accessible to the MCP server.
+The selected environment needs `ipykernel`. To set a default when launching the
+MCP server, set `JUPYTER_NOTEBOOK_MCP_PYTHON_EXECUTABLE` to that interpreter.
+With neither set, execution requires a registered notebook kernelspec with an
+absolute executable outside the MCP server environment. Use `stop_kernel`
+before changing the interpreter for a live notebook.
+
+The kernel starts in the notebook's directory. Kernels stop
+after 30 minutes of inactivity by default. Set
+`JUPYTER_NOTEBOOK_MCP_KERNEL_IDLE_TIMEOUT_SECONDS` in the server environment to
+change the timeout. `stop_kernel` discards the kernel's in-memory state.
 
 Run the tests with `uv run python -m unittest discover -s tests`.

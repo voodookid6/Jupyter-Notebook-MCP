@@ -2,11 +2,22 @@
 name = "jupyter-notebook-mcp"
 version = "0.1.0"
 requires-python = ">=3.11"
-dependencies = ["fastmcp", "nbclient", "nbformat"]
+dependencies = ["anyio", "fastmcp", "jupyter-client", "nbclient", "nbformat"]
 
 [project.scripts]
 jupyter-notebook-mcp = "jupyter_notebook_mcp.server:main"
 
+[dependency-groups]
+dev = [
+    "ipykernel",
+    "pytest>=9.2.0",
+]
+
 [build-system]
 requires = ["hatchling"]
 build-backend = "hatchling.build"
+
+[tool.pytest.ini_options]
+filterwarnings = [
+    "ignore:Proactor event loop does not implement add_reader:RuntimeWarning:zmq._future",
+]

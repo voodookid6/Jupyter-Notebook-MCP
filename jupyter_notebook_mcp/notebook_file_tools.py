@@ -1,0 +1,214 @@
+from dataclasses import dataclass
+from typing import cast
+
+from ._notebook_store import (
+    CellResult,
+    CellTarget,
+    CellType,
+    cell_index,
+    cell_result,
+    checked_cell_index,
+    checked_cells,
+    create_notebook_file,
+    notebook_format,
+    open_cells,
+)
+
+
+cell_constructors = {
+    "code": notebook_format.v4.new_code_cell,
+    "markdown": notebook_format.v4.new_markdown_cell,
+    "raw": notebook_format.v4.new_raw_cell,
+}
+
+
+@dataclass(frozen=True)
+class CreatedNotebook:
+    path: str
+
+
+@dataclass(frozen=True)
+class RemovedCell:
+    index: int
+    cell_id: str
+
+
+async def create_notebook(path: str) -> CreatedNotebook:
+    """Create an empty Jupyter notebook and return its absolute path.
+
+    The parent directory must exist. The requested filename must be unused.
+
+    Args:
+        path: Path for the new .ipynb file on the server.
+
+    Returns:
+        The absolute path of the created notebook.
+    """
+    return CreatedNotebook(str(await create_notebook_file(path)))
+
+
+async def read_cell(
+    path: str, index: int | None = None, cell_id: str | None = None, *, include_outputs: bool = False
+) -> CellResult:
+    """Read one cell from an existing Jupyter notebook.
+
+    Provide exactly one of `index` or `cell_id`. The result includes the cell's
+    index, ID, type, data, MCP resource URI, and source `content_hash` for
+    `edit_cell` or `remove_cell`. Set `include_outputs` to include stored outputs.
+
+    Args:
+        path: Path to an existing .ipynb file on the server.
+        index: Zero-based position of the cell to read.
+        cell_id: ID of the cell to read, as returned by a previous tool call.
+        include_outputs: Include stored code cell outputs. Defaults to false.
+
+    Returns:
+        The cell data, index, ID, type, resource URI, and source hash.
+    """
+    async with open_cells(path) as (notebook_path, cells):
+        position = cell_index(cells, index, cell_id)
+        return cell_result(notebook_path, position, cells[position], include_outputs=include_outputs)
+
+
+async def read_cells(
+    path: str,
+    indices: list[int] | None = None,
+    cell_ids: list[str] | None = None,
+    *,
+    include_outputs: bool = False,
+) -> list[CellResult]:
+    """Read several cells from the same notebook in the order requested.
+
+    Provide either `indices` or `cell_ids`. Each result includes the cell's
+    index, ID, type, data, resource URI, and source hash for edits or removals.
+
+    Args:
+        path: Path to an existing .ipynb file on the server.
+        indices: Zero-based positions of the cells to read.
+        cell_ids: IDs of the cells to read.
+        include_outputs: Include stored code cell outputs. Defaults to false.
+
+    Returns:
+        The cell data, selectors, resource URI, and source hash for each target, in request order.
+    """
+    if (indices is None) == (cell_ids is None):
+        raise ValueError("Provide exactly one of indices or cell_ids")
+    async with open_cells(path) as (notebook_path, cells):
+        if indices is not None:
+            positions = [cell_index(cells, index, None) for index in indices]
+        else:
+            positions = [cell_index(cells, None, cell_id) for cell_id in (cell_ids or [])]
+        return [
+            cell_result(notebook_path, position, cells[position], include_outputs=include_outputs)
+            for position in positions
+        ]
+
+
+async def add_cell(
+    path: str,
+    source: str,
+    cell_type: CellType = "code",
+    index: int | None = None,
+    cell_id: str | None = None,
+) -> CellResult:
+    """Insert a cell into an existing Jupyter notebook and save it.
+
+    Provide either `index` or `cell_id` to insert before a cell. Omit both to
+    append. The result includes the new cell's index, ID, type, data, MCP
+    resource URI, and source `content_hash` for `edit_cell` or `remove_cell`.
+
+    Args:
+        path: Path to an existing .ipynb file on the server.
+        source: Full text of the new cell.
+        cell_type: Cell kind. Use code, markdown, or raw. Defaults to code.
+        index: Zero-based insertion position. Use the cell count to append.
+        cell_id: ID of the existing cell to insert before.
+
+    Returns:
+        The new cell data, index, ID, type, resource URI, and source hash.
+    """
+    async with open_cells(path, write=True) as (notebook_path, cells):
+        end = len(cells)
+        if cell_id is None and (index is None or index == end):
+            position = end
+        else:
+            position = cell_index(cells, index, cell_id)
+        cell = cell_constructors[cell_type](source)
+        cells.insert(position, cell)
+        return cell_result(notebook_path, position, cell)
+
+
+async def edit_cell(
+    path: str,
+    source: str,
+    content_hash: str,
+    index: int | None = None,
+    cell_id: str | None = None,
+) -> CellResult:
+    """Replace the full source of one existing cell and save the notebook.
+
+    Provide exactly one of `index` or `cell_id` and the hash of the version
+    your edit is based on. If the cell has changed, read it again before
+    editing. The result includes the updated cell and its new hash.
+
+    Args:
+        path: Path to an existing .ipynb file on the server.
+        source: Complete replacement text for the cell's source.
+        content_hash: Hash of the cell source your edit is based on.
+        index: Zero-based position of the cell to edit.
+        cell_id: ID of the cell to edit, as returned by a previous tool call.
+
+    Returns:
+        The updated cell data, index, ID, type, resource URI, and new source hash.
+    """
+    async with open_cells(path, write=True) as (notebook_path, cells):
+        position = checked_cell_index(cells, index, cell_id, content_hash)
+        cell = cells[position]
+        cell["source"] = source
+        return cell_result(notebook_path, position, cell)
+
+
+async def remove_cell(
+    path: str,
+    content_hash: str,
+    index: int | None = None,
+    cell_id: str | None = None,
+) -> RemovedCell:
+    """Remove one cell and save the notebook.
+
+    Provide exactly one of `index` or `cell_id` and the current source hash.
+    The result contains the removed cell's ID and its former index.
+
+    Args:
+        path: Path to an existing .ipynb file on the server.
+        content_hash: Hash of the cell source your removal is based on.
+        index: Zero-based position of the cell to remove.
+        cell_id: ID of the cell to remove, as returned by a previous tool call.
+
+    Returns:
+        The removed cell's ID and its original index.
+    """
+    removed = await remove_cells(path, [CellTarget(content_hash, index=index, cell_id=cell_id)])
+    return removed[0]
+
+
+async def remove_cells(path: str, targets: list[CellTarget]) -> list[RemovedCell]:
+    """Remove several cells from the same notebook in one save.
+
+    Each target needs an `index` or `cell_id` and its current `content_hash`.
+    All targets must be distinct and valid for the batch to be saved. Results
+    give the removed IDs and their original indices in request order.
+
+    Args:
+        path: Path to an existing .ipynb file on the server.
+        targets: Nonempty list of cells to remove and their source hashes.
+
+    Returns:
+        Removed cell IDs and original indices, in request order.
+    """
+    if not targets:
+        raise ValueError("Provide at least one cell to remove")
+    async with open_cells(path, write=True) as (_, cells):
+        selected = checked_cells(cells, targets)
+        cells[:] = [cell for position, cell in enumerate(cells) if position not in selected]
+        return [RemovedCell(position, cast(str, cell["id"])) for position, cell in selected.items()]

@@ -1,0 +1,51 @@
+import json
+import sys
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from typing import TypeVar
+from unittest import IsolatedAsyncioTestCase
+from unittest.mock import patch
+
+from fastmcp import Client
+from fastmcp.client.transports import ClientTransport
+
+from jupyter_notebook_mcp._notebook_store import CellResult
+
+Transport = TypeVar("Transport", bound=ClientTransport)
+
+
+def write_notebook(
+    path: Path,
+    *,
+    source: str = "print(1)",
+    output: str = "1\n",
+    execution_count: int = 1,
+    legacy: bool = False,
+) -> None:
+    cell: dict[str, object] = {
+        "cell_type": "code",
+        "execution_count": execution_count,
+        "metadata": {"tags": [f"run-{execution_count}"]},
+        "outputs": [{"output_type": "stream", "name": "stdout", "text": output}],
+        "source": source,
+    }
+    if not legacy:
+        cell["id"] = "existing"
+    path.write_text(
+        json.dumps({"nbformat": 4, "nbformat_minor": 4 if legacy else 5, "metadata": {}, "cells": [cell]}),
+        encoding="utf-8",
+    )
+
+
+async def call_cell(client: Client[Transport], name: str, path: Path, **args: str | int | bool) -> CellResult:
+    result = await client.call_tool(name, {"path": str(path), **args})
+    assert result.structured_content is not None
+    return CellResult(**result.structured_content)
+
+
+class NotebookTestCase(IsolatedAsyncioTestCase):
+    def setUp(self) -> None:
+        self.enterContext(patch.dict("os.environ", {"JUPYTER_NOTEBOOK_MCP_PYTHON_EXECUTABLE": sys.executable}))
+        self.directory = Path(self.enterContext(TemporaryDirectory()))
+        self.path = self.directory / "my notebook #.ipynb"
+        write_notebook(self.path)

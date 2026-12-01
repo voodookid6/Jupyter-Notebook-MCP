@@ -142,8 +142,11 @@ class NotebookFileToolTests(NotebookTestCase):
             assert isinstance(error, TextContent)
             self.assertIn("Invalid regular expression", error.text)
 
-    async def test_slow_search_times_out_without_blocking_notebook_reads(self) -> None:
+    async def test_slow_search_holds_its_notebook_lock_and_leaves_other_notebooks_responsive(self) -> None:
         write_notebook(self.path, source="a" * 28 + "!")
+        lock = notebook_lock(self.path.resolve())
+        other_path = self.directory / "other.ipynb"
+        write_notebook(other_path)
         worker_started = asyncio.Event()
         workers: list[asyncio.subprocess.Process] = []
 
@@ -165,10 +168,15 @@ class NotebookFileToolTests(NotebookTestCase):
                         raise_on_error=False,
                     ))
                     await asyncio.wait_for(worker_started.wait(), timeout=5)
-                    cell = await asyncio.wait_for(call_cell(client, "read_cell", self.path, index=0), timeout=1.5)
-                    self.assertEqual(cell.cell_id, "existing")
+                    self.assertTrue(lock.locked())
+                    same_notebook = tasks.create_task(call_cell(client, "read_cell", self.path, index=0))
+                    other_cell = await asyncio.wait_for(call_cell(client, "read_cell", other_path, index=0), timeout=1.5)
+                    self.assertEqual(other_cell.cell_id, "existing")
+                    self.assertFalse(same_notebook.done())
                     self.assertFalse(search.done())
 
+            self.assertFalse(lock.locked())
+            self.assertEqual(same_notebook.result().cell_id, "existing")
             result = search.result()
             self.assertTrue(result.is_error)
             [error] = result.content
@@ -176,6 +184,25 @@ class NotebookFileToolTests(NotebookTestCase):
             self.assertIn("Notebook search timed out", error.text)
             [worker] = workers
             self.assertIsNotNone(worker.returncode)
+
+    async def test_search_worker_failure_reports_stderr(self) -> None:
+        async def fail_worker(executable: str, *args, **kwargs) -> asyncio.subprocess.Process:
+            return await asyncio.create_subprocess_exec(
+                executable, "-c", "import sys; sys.stderr.write('search worker diagnostic'); sys.exit(7)",
+                **kwargs,
+            )
+
+        async with Client(mcp) as client:
+            with patch.object(_cell_search, "create_subprocess_exec", side_effect=fail_worker):
+                result = await client.call_tool(
+                    "search_cells", {"path": str(self.path), "query": "print"}, raise_on_error=False,
+                )
+
+        self.assertTrue(result.is_error)
+        [error] = result.content
+        assert isinstance(error, TextContent)
+        self.assertIn("exit code 7", error.text)
+        self.assertIn("search worker diagnostic", error.text)
 
     async def test_search_cells_can_search_a_subset_by_index_or_id(self) -> None:
         write_notebook(self.path, source="needle in first cell")

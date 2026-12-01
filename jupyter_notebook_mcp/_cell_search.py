@@ -5,19 +5,22 @@ import subprocess
 from asyncio import create_subprocess_exec
 from collections.abc import Iterator, Sequence
 from dataclasses import asdict, dataclass
-from json import dumps, load, loads
+from json import JSONDecodeError, dumps, load, loads
+from pathlib import Path
 from sys import executable, stdin, stdout
 from typing import Any, cast
 
+from anyio.to_thread import run_sync
 from nbformat import NotebookNode
 
 from ._async_utils import wait_for_task
-from ._notebook_store import cell_index, open_cells
+from ._notebook_store import cell_index, notebook_lock, open_cells
 
 _logger = logging.getLogger(__name__)
 _MAX_SEARCH_MATCHES = 100
 _MAX_SEARCH_LINE_LENGTH = 500
 _SEARCH_TIMEOUT_SECONDS = 5
+_MAX_WORKER_DIAGNOSTIC_BYTES = 2000
 
 
 @dataclass(frozen=True)
@@ -54,8 +57,9 @@ async def search_cells(
     within the source or output text. Output indices are zero-based and
     null for source matches. Long lines are clipped around the match. Provide
     either indices or cell IDs to restrict the search. Omit both to search all
-    cells. An empty list selects no cells. The search reads the saved notebook
-    and times out after five seconds.
+    cells. An empty list selects no cells. The search holds the notebook lock
+    while the worker reads and scans the saved notebook. The worker times out
+    after five seconds.
 
     Args:
         path: Path to an existing .ipynb file on the server.
@@ -78,12 +82,14 @@ async def search_cells(
     if indices is not None and cell_ids is not None:
         raise ValueError("Provide either indices or cell_ids")
 
+    notebook_path = await run_sync(Path(path).resolve)
     request = dumps({
-        "path": path, "query": query, "indices": indices, "cell_ids": cell_ids,
+        "path": str(notebook_path), "query": query, "indices": indices, "cell_ids": cell_ids,
         "search_outputs": search_outputs, "limit": limit, "regex": regex,
         "case_sensitive": case_sensitive,
     }).encode("utf-8")
-    response = await _run_search(request)
+    async with notebook_lock(notebook_path):
+        response = await _run_search(request)
     if "error" in response:
         raise ValueError(response["error"])
     result = response["result"]
@@ -97,7 +103,7 @@ async def _run_search(request: bytes) -> dict[str, Any]:
     # A backtracking regex can hold the GIL, so a worker thread cannot isolate it.
     process = await create_subprocess_exec(
         executable, "-m", "jupyter_notebook_mcp._cell_search",
-        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
         creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
     )
     communication = asyncio.create_task(process.communicate(request))
@@ -113,7 +119,7 @@ async def _run_search(request: bytes) -> dict[str, Any]:
 
     try:
         async with asyncio.timeout(_SEARCH_TIMEOUT_SECONDS):
-            output, _ = await asyncio.shield(communication)
+            output, stderr = await asyncio.shield(communication)
     except BaseException as error:
         await wait_for_task(
             asyncio.create_task(stop_worker()), logger=_logger,
@@ -122,9 +128,14 @@ async def _run_search(request: bytes) -> dict[str, Any]:
         if isinstance(error, TimeoutError):
             raise TimeoutError("Notebook search timed out. Narrow the query or select fewer cells.") from error
         raise
+    diagnostic = stderr[-_MAX_WORKER_DIAGNOSTIC_BYTES:].decode("utf-8", errors="replace").strip()
+    detail = f"\n{diagnostic}" if diagnostic else ""
     if process.returncode != 0:
-        raise RuntimeError("Notebook search worker failed")
-    return cast(dict[str, Any], loads(output))
+        raise RuntimeError(f"Notebook search worker failed (exit code {process.returncode}){detail}")
+    try:
+        return cast(dict[str, Any], loads(output))
+    except (JSONDecodeError, UnicodeDecodeError) as error:
+        raise RuntimeError(f"Notebook search worker returned an invalid response{detail}") from error
 
 
 def _output_search_text(output: NotebookNode) -> str:

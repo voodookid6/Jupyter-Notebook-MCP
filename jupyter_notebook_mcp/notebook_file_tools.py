@@ -1,4 +1,5 @@
 from dataclasses import dataclass
+from difflib import unified_diff
 from typing import cast
 
 from ._notebook_store import (
@@ -159,13 +160,24 @@ async def edit_cell(
         cell_id: ID of the cell to edit, as returned by a previous tool call.
 
     Returns:
-        The updated cell data, index, ID, type, resource URI, and new source hash.
+        The updated cell data, index, ID, type, resource URI, and new source hash,
+        plus a `diff` of old vs new source.
     """
     async with open_cells(path, write=True) as (notebook_path, cells):
         position = checked_cell_index(cells, index, cell_id, content_hash)
         cell = cells[position]
+        old_source = cast(str, cell["source"])
         cell["source"] = source
-        return cell_result(notebook_path, position, cell)
+        diff = "".join(
+            unified_diff(
+                old_source.splitlines(keepends=True),
+                source.splitlines(keepends=True),
+                fromfile=f"cell/{cell['id']}",
+                tofile=f"cell/{cell['id']}",
+                lineterm="",
+            )
+        )
+        return cell_result(notebook_path, position, cell, diff=diff)
 
 
 async def remove_cell(

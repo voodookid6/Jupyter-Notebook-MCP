@@ -105,10 +105,10 @@ async def execute_cells(
             client.timeout = timeout
             for offset, (index, cell) in enumerate(selected.items()):
                 executed = await client.async_execute_cell(cell, index)
-                result = cell_result(notebook_path, index, executed)
+                result = cell_result(notebook_path, index, executed, include_outputs=True)
                 yield ExecutedCell(
                     result.index, result.cell_id, result.cell_type, result.cell,
-                    result.uri, result.content_hash, started and offset == 0,
+                    result.uri, result.content_hash, None, started and offset == 0
                 )
 
 

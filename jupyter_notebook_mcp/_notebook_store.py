@@ -8,7 +8,7 @@ from os import fstat
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from time import sleep
-from typing import Literal, Protocol, cast
+from typing import Literal, Optional, Protocol, cast
 from urllib.parse import quote
 from uuid import NAMESPACE_URL, uuid5
 from weakref import WeakValueDictionary
@@ -56,6 +56,7 @@ class CellResult:
     cell: dict[str, object]
     uri: str
     content_hash: str
+    diff: Optional[str]
 
 
 @dataclass(frozen=True)
@@ -192,7 +193,7 @@ def checked_cells(cells: Sequence[NotebookNode], targets: Sequence[CellTarget]) 
 
 
 def cell_result(
-    path: Path, index: int, cell: NotebookNode, *, include_outputs: bool = True
+    path: Path, index: int, cell: NotebookNode, *, include_outputs: bool = False, diff: Optional[str] = None
 ) -> CellResult:
     cell_id = cast(str, cell["id"])
     cell_type = cast(CellType, cell["cell_type"])
@@ -201,7 +202,7 @@ def cell_result(
         data = data.copy()
         del data["outputs"]
     uri = CELL_URI_TEMPLATE.format(path=quote(str(path), safe=""), cell_id=quote(cell_id, safe=""))
-    return CellResult(index, cell_id, cell_type, data, uri, _content_hash(cell))
+    return CellResult(index, cell_id, cell_type, data, uri, _content_hash(cell), diff)
 
 
 async def create_notebook_file(path: str) -> Path:

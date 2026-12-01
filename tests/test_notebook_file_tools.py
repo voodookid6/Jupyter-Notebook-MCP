@@ -113,6 +113,21 @@ class NotebookFileToolTests(NotebookTestCase):
             self.assertEqual(saved.cell["source"], "print(2)")
             self.assertEqual(self.path.read_bytes(), before)
 
+    async def test_edit_returns_a_diff_of_old_and_new_source(self) -> None:
+        async with Client(mcp) as client:
+            original = await call_cell(client, "read_cell", self.path, index=0)
+            self.assertEqual(original.cell["source"], "print(1)")
+            edited = await call_cell(
+                client, "edit_cell", self.path, index=0,
+                source="print(2)\nprint(3)", content_hash=original.content_hash,
+            )
+            self.assertEqual(edited.cell["source"], "print(2)\nprint(3)")
+            self.assertNotEqual(edited.content_hash, original.content_hash)
+            assert edited.diff
+            self.assertIn("-print(1)", edited.diff)
+            self.assertIn("+print(2)", edited.diff)
+            self.assertIn("+print(3)", edited.diff)
+
     async def test_concurrent_edits_of_the_same_version_only_save_once(self) -> None:
         async with Client(mcp) as client:
             original = await call_cell(client, "read_cell", self.path, index=0)

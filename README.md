@@ -22,6 +22,12 @@ Cell tools take an existing `.ipynb` path on the server.
 | `stop_kernel` | Stop the notebook's kernel. Returns whether a kernel was stopped. |
 | `interrupt_kernel` | Interrupt the notebook's running kernel without stopping it. Returns whether a kernel was interrupted. |
 
+Tools that return cell outputs preview up to 1,000 characters of compact output JSON
+per cell. Outputs share the budget evenly, and smaller outputs leave their unused
+share for others. A final error gets priority. `outputs_truncated` indicates that
+output was clipped or omitted from the response. Use `read_cell` with `include_outputs: true` and a larger
+`max_output_chars` to inspect more of the saved output.
+
 Indices are zero-based. Read, add, and edit results include the cell, its index, its ID, its type, a
 22-character `content_hash`, and an MCP resource URI. Edit results additionally include a `diff` of old vs new source. The `notebook://notebooks/{path}/cells/{cell_id}`
 resource template takes a percent-encoded notebook path and a cell ID. Use the

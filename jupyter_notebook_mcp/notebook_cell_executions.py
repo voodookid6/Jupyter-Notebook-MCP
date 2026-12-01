@@ -59,8 +59,8 @@ async def execute_cell(
         python_executable: Absolute path to the client's Python on the server.
 
     Returns:
-        The cell with its saved outputs and source hash. `fresh_kernel` is true
-        if this call started the kernel. Cell errors appear in the outputs.
+        The cell with an output preview and source hash. `fresh_kernel` is true
+        if this call started the kernel. Use read_cell to inspect more saved output.
     """
     target = CellTarget(content_hash, index=index, cell_id=cell_id)
     executed = [
@@ -94,8 +94,8 @@ async def execute_cells(
         continue_on_error: Continue to later targets after a cell error. Defaults to false.
 
     Returns:
-        One result per processed target, in request order, with saved outputs
-        and a source hash. If the batch started the kernel, only the first result
+        One result per processed target, in request order, with an output preview
+        and source hash. If the batch started the kernel, only the first result
         has `fresh_kernel` set to true.
     """
     if timeout <= 0:
@@ -118,7 +118,8 @@ async def execute_cells(
                 result = cell_result(notebook_path, index, executed, include_outputs=True)
                 yield ExecutedCell(
                     result.index, result.cell_id, result.cell_type, result.cell,
-                    result.uri, result.content_hash, None, started and offset == 0
+                    result.uri, result.content_hash, None, started and offset == 0,
+                    outputs_truncated=result.outputs_truncated,
                 )
                 if failed and not continue_on_error:
                     break

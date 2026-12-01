@@ -12,6 +12,7 @@ from mcp.types import TextContent
 from nbclient import NotebookClient
 from nbformat import NotebookNode
 
+from jupyter_notebook_mcp._notebook_store import DEFAULT_MAX_OUTPUT_CHARS
 from jupyter_notebook_mcp.notebook_cell_executions import ExecutedCell
 from jupyter_notebook_mcp.server import mcp
 from tests._support import NotebookTestCase, call_cell, call_tool_as, write_notebook
@@ -97,6 +98,65 @@ class NotebookExecutionTests(NotebookTestCase):
             assert restarted.structured_content is not None
             self.assertIs(restarted.structured_content["fresh_kernel"], True)
             self.assertEqual(restarted.structured_content["cell"]["outputs"][0]["ename"], "NameError")
+
+    async def test_execution_truncates_responses_and_saves_full_output(self) -> None:
+        output_length = 2 * DEFAULT_MAX_OUTPUT_CHARS
+        source = f"print('x' * {output_length})"
+        write_notebook(self.path, source=source)
+        async with Client(mcp) as client:
+            cell = await call_cell(client, "read_cell", self.path, index=0)
+            second = await call_cell(client, "add_cell", self.path, source=source)
+            path = {"path": str(self.path)}
+            single = await client.call_tool("execute_cell", {**path, "index": 0, "content_hash": cell.content_hash})
+            batch = await client.call_tool(
+                "execute_cells", {**path, "targets": [{"index": 1, "content_hash": second.content_hash}]},
+            )
+            assert single.structured_content is not None and batch.structured_content is not None
+            for result in (single.structured_content, *batch.structured_content["result"]):
+                self.assertTrue(result["outputs_truncated"])
+                outputs = result["cell"]["outputs"]
+                self.assertLessEqual(len(json.dumps(outputs, separators=(",", ":"))), DEFAULT_MAX_OUTPUT_CHARS)
+                self.assertTrue(outputs[0]["text"])
+                saved = await call_cell(
+                    client, "read_cell", self.path, index=result["index"],
+                    include_outputs=True, max_output_chars=3 * DEFAULT_MAX_OUTPUT_CHARS,
+                )
+                self.assertFalse(saved.outputs_truncated)
+                self.assertEqual(saved.cell["outputs"][0]["text"], "x" * output_length + "\n")
+
+    async def test_execution_previews_multiple_display_outputs_with_one_budget(self) -> None:
+        output_length = 2 * DEFAULT_MAX_OUTPUT_CHARS
+        full_texts = ["x" * output_length, "y" * output_length]
+        write_notebook(
+            self.path,
+            source=(
+                "from IPython.display import display\n"
+                f"display({{'text/plain': 'x' * {output_length}}}, raw=True)\n"
+                f"display({{'text/plain': 'y' * {output_length}}}, raw=True)"
+            ),
+        )
+        async with Client(mcp) as client:
+            cell = await call_cell(client, "read_cell", self.path, index=0)
+            result = await call_tool_as(
+                client, "execute_cell", self.path, ExecutedCell, index=0, content_hash=cell.content_hash,
+            )
+            self.assertTrue(result.outputs_truncated)
+            outputs = result.cell["outputs"]
+            self.assertLessEqual(len(json.dumps(outputs, separators=(",", ":"))), DEFAULT_MAX_OUTPUT_CHARS)
+            self.assertEqual([output["output_type"] for output in outputs], ["display_data", "display_data"])
+            previews = [output["data"]["text/plain"] for output in outputs]
+            for full_text, preview in zip(full_texts, previews, strict=True):
+                self.assertTrue(preview)
+                self.assertTrue(full_text.startswith(preview))
+                self.assertLess(len(preview), len(full_text))
+            self.assertLessEqual(abs(len(previews[0]) - len(previews[1])), 1)
+
+            saved = await call_cell(
+                client, "read_cell", self.path, index=0, include_outputs=True,
+                max_output_chars=5 * DEFAULT_MAX_OUTPUT_CHARS,
+            )
+            self.assertFalse(saved.outputs_truncated)
+            self.assertEqual([output["data"]["text/plain"] for output in saved.cell["outputs"]], full_texts)
 
     async def test_execution_timeout_applies_to_each_cell(self) -> None:
         write_notebook(self.path, source="from time import sleep\nprint('partial', flush=True)\nsleep(5)")

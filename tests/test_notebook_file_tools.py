@@ -8,7 +8,13 @@ from fastmcp import Client
 from mcp.types import TextContent
 from nbformat import NotebookNode
 
-from jupyter_notebook_mcp._notebook_store import CellTarget, NotebookWriter, notebook_format, open_notebook_for_execution
+from jupyter_notebook_mcp._notebook_store import (
+    DEFAULT_MAX_OUTPUT_CHARS,
+    CellTarget,
+    NotebookWriter,
+    notebook_format,
+    open_notebook_for_execution,
+)
 from jupyter_notebook_mcp.server import mcp
 from tests._support import NotebookTestCase, call_cell, call_tool_as, write_notebook
 from jupyter_notebook_mcp.notebook_file_tools import MovedCell
@@ -197,6 +203,69 @@ class NotebookFileToolTests(NotebookTestCase):
         )
         self.assertEqual(default.content_hash, with_outputs.content_hash)
         self.assertEqual(self.path.read_bytes(), before)
+
+    async def test_read_cell_can_expand_the_output_preview(self) -> None:
+        output = '"\\' * DEFAULT_MAX_OUTPUT_CHARS + "\n"
+        write_notebook(self.path, output="first stream\n")
+        notebook = json.loads(self.path.read_bytes())
+        notebook["cells"][0]["outputs"].append({"output_type": "stream", "name": "stderr", "text": output})
+        self.path.write_text(json.dumps(notebook), encoding="utf-8")
+        before = self.path.read_bytes()
+        async with Client(mcp) as client:
+            preview = await call_cell(client, "read_cell", self.path, index=0, include_outputs=True)
+            self.assertTrue(preview.outputs_truncated)
+            limited = preview.cell["outputs"]
+            self.assertLessEqual(
+                len(json.dumps(limited, separators=(",", ":"), ensure_ascii=False)), DEFAULT_MAX_OUTPUT_CHARS,
+            )
+            first, second = limited
+            self.assertEqual(first["text"], "first stream\n")
+            self.assertTrue(output.startswith(second["text"]))
+            self.assertTrue(second["text"])
+
+            expanded = await call_cell(
+                client, "read_cell", self.path, index=0,
+                include_outputs=True, max_output_chars=5 * DEFAULT_MAX_OUTPUT_CHARS,
+            )
+            self.assertFalse(expanded.outputs_truncated)
+            self.assertEqual([item["text"] for item in expanded.cell["outputs"]], ["first stream\n", output])
+            batch = await client.call_tool(
+                "read_cells", {"path": str(self.path), "indices": [0], "include_outputs": True},
+            )
+            self.assertEqual(batch.structured_content, {"result": [asdict(preview)]})
+            self.assertEqual(self.path.read_bytes(), before)
+
+    async def test_output_preview_prioritizes_the_final_error(self) -> None:
+        stream_text = "x" * (2 * DEFAULT_MAX_OUTPUT_CHARS)
+        error = {
+            "output_type": "error", "ename": "ValueError", "evalue": "example",
+            "traceback": ["outer frame", "inner frame"],
+        }
+        write_notebook(self.path, output=stream_text)
+        notebook = json.loads(self.path.read_bytes())
+        notebook["cells"][0]["outputs"].append(error)
+        self.path.write_text(json.dumps(notebook), encoding="utf-8")
+        async with Client(mcp) as client:
+            result = await call_cell(client, "read_cell", self.path, index=0, include_outputs=True)
+            self.assertTrue(result.outputs_truncated)
+            stream, actual_error = result.cell["outputs"]
+            self.assertTrue(stream["text"])
+            self.assertLess(len(stream["text"]), len(stream_text))
+            self.assertEqual(actual_error, error)
+
+            error["traceback"] = ["outer frame", "inner frame " + stream_text]
+            self.path.write_text(json.dumps(notebook), encoding="utf-8")
+            result = await call_cell(client, "read_cell", self.path, index=0, include_outputs=True)
+            self.assertTrue(result.outputs_truncated)
+            [actual_error] = result.cell["outputs"]
+            self.assertEqual(actual_error["ename"], "ValueError")
+            self.assertEqual(actual_error["evalue"], "example")
+            [frame] = actual_error["traceback"]
+            self.assertTrue(frame.startswith("inner frame "))
+            self.assertLess(len(frame), len(error["traceback"][-1]))
+            self.assertLessEqual(
+                len(json.dumps(result.cell["outputs"], separators=(",", ":"))), DEFAULT_MAX_OUTPUT_CHARS,
+            )
 
     async def test_add_inserts_before_an_anchor_or_appends(self) -> None:
         async with Client(mcp) as client:

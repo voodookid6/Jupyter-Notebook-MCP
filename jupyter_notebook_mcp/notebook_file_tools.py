@@ -9,6 +9,7 @@ from markdown_it import MarkdownIt
 from nbformat import NotebookNode
 
 from ._notebook_store import (
+    DEFAULT_MAX_OUTPUT_CHARS,
     CellResult,
     CellTarget,
     CellType,
@@ -131,7 +132,12 @@ async def notebook_overview(path: str) -> NotebookOverview:
 
 
 async def read_cell(
-    path: str, index: int | None = None, cell_id: str | None = None, *, include_outputs: bool = False
+    path: str,
+    index: int | None = None,
+    cell_id: str | None = None,
+    *,
+    include_outputs: bool = False,
+    max_output_chars: int = DEFAULT_MAX_OUTPUT_CHARS,
 ) -> CellResult:
     """Read one cell from an existing Jupyter notebook.
 
@@ -144,13 +150,21 @@ async def read_cell(
         index: Zero-based position of the cell to read.
         cell_id: ID of the cell to read, as returned by a previous tool call.
         include_outputs: Include stored code cell outputs. Defaults to false.
+        max_output_chars: Character budget for the compact output JSON, at least 2.
+            Set a larger value to read more saved output.
 
     Returns:
-        The cell data, index, ID, type, resource URI, and source hash.
+        The cell data, index, ID, type, resource URI, and source hash. The
+        `outputs_truncated` field indicates when the output preview was shortened.
     """
+    if max_output_chars < 2:
+        raise ValueError("max_output_chars must be at least 2")
     async with open_cells(path) as (notebook_path, cells):
         position = cell_index(cells, index, cell_id)
-        return cell_result(notebook_path, position, cells[position], include_outputs=include_outputs)
+        return cell_result(
+            notebook_path, position, cells[position],
+            include_outputs=include_outputs, max_output_chars=max_output_chars,
+        )
 
 
 async def read_cells(
@@ -173,6 +187,7 @@ async def read_cells(
 
     Returns:
         The cell data, selectors, resource URI, and source hash for each target, in request order.
+        Included outputs use the default preview limit for each cell.
     """
     if (indices is None) == (cell_ids is None):
         raise ValueError("Provide exactly one of indices or cell_ids")

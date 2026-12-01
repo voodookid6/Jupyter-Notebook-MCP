@@ -2,8 +2,10 @@ from asyncio import CancelledError, Lock
 from base64 import urlsafe_b64encode
 from collections.abc import AsyncGenerator, Sequence
 from contextlib import asynccontextmanager
-from dataclasses import dataclass
+from copy import deepcopy
+from dataclasses import dataclass, field
 from hashlib import blake2s
+from json import JSONEncoder
 from os import fstat
 from pathlib import Path
 from tempfile import NamedTemporaryFile
@@ -47,6 +49,8 @@ notebook_format = cast(NotebookFormat, nbformat)
 _notebook_locks: WeakValueDictionary[Path, Lock] = WeakValueDictionary()
 CellType = Literal["code", "markdown", "raw"]
 CELL_URI_TEMPLATE = "notebook://notebooks/{path}/cells/{cell_id}"
+DEFAULT_MAX_OUTPUT_CHARS = 1000
+_output_encoder = JSONEncoder(ensure_ascii=False, separators=(",", ":"))
 
 
 @dataclass(frozen=True)
@@ -58,6 +62,7 @@ class CellResult:
     uri: str
     content_hash: str
     diff: Optional[str]
+    outputs_truncated: bool = field(default=False, kw_only=True)
 
 
 @dataclass(frozen=True)
@@ -225,17 +230,124 @@ def checked_cells(cells: Sequence[NotebookNode], targets: Sequence[CellTarget]) 
     return selected
 
 
+def _clip_output_text(text: str, limit: int) -> str:
+    low, high = 0, min(len(text), limit)
+    while low < high:
+        middle = (low + high + 1) // 2
+        if len(_output_encoder.encode(text[:middle])) - 2 <= limit:
+            low = middle
+        else:
+            high = middle - 1
+    return text[:low]
+
+
+def _output_preview(output: dict[str, Any], limit: int) -> dict[str, Any] | None:
+    output_type = output["output_type"]
+    if output_type == "stream":
+        preview = {"output_type": output_type, "name": output["name"], "text": ""}
+        fields, key, text = preview, "text", output["text"]
+    elif output_type == "error":
+        preview = {"output_type": output_type, "ename": output["ename"], "evalue": "", "traceback": []}
+        fields, key, text = preview, "evalue", output["evalue"]
+    else:
+        # Keep a plain-text fallback without cutting binary data or structured MIME payloads.
+        text = output.get("data", {}).get("text/plain")
+        if not isinstance(text, str):
+            return None
+        preview = {"output_type": output_type, "data": {"text/plain": ""}, "metadata": {}}
+        if output_type == "execute_result":
+            preview["execution_count"] = output["execution_count"]
+        fields, key = preview["data"], "text/plain"
+
+    available = limit - len(_output_encoder.encode(preview))
+    if available < 0:
+        return None
+    fields[key] = _clip_output_text(text, available)
+    if output_type == "error":
+        remaining = limit - len(_output_encoder.encode(preview))
+        frames: list[str] = []
+        for frame in reversed(output["traceback"]):
+            separator = 1 if frames else 0
+            budget = remaining - separator - 2  # The frame's quotation marks.
+            if budget < 0:
+                break
+            clipped = _clip_output_text(frame, budget)
+            if frame and not clipped:
+                break
+            frames.append(clipped)
+            remaining -= len(_output_encoder.encode(clipped)) + separator
+            if clipped != frame:
+                break
+        preview["traceback"] = frames[::-1]
+    return preview
+
+
+def _output_size(output: dict[str, Any], limit: int) -> int:
+    size = 0
+    for part in _output_encoder.iterencode(output):
+        size += len(part)
+        if size > limit:
+            break
+    return size
+
+
+def _limit_outputs(
+    outputs: list[dict[str, Any]], max_output_chars: int
+) -> tuple[list[dict[str, Any]], bool]:
+    if not outputs:
+        return [], False
+
+    # Charge each output for a comma. The first output's unused comma covers one bracket.
+    remaining = max_output_chars - 1
+    sizes = [_output_size(output, remaining) for output in outputs]
+    terminal_error = len(outputs) - 1 if outputs[-1]["output_type"] == "error" else None
+    order = sorted((index for index in range(len(outputs)) if index != terminal_error), key=sizes.__getitem__)
+    if terminal_error is not None:
+        order.insert(0, terminal_error)
+
+    previews: list[dict[str, Any] | None] = [None] * len(outputs)
+    truncated = False
+    for offset, index in enumerate(order):
+        # Fit smaller outputs first so unused portions of their shares reach larger outputs.
+        slots = 1 if index == terminal_error else len(order) - offset
+        budget = remaining // slots - 1
+        output = outputs[index]
+        size = sizes[index]
+        if size <= budget:
+            previews[index] = deepcopy(output)
+            remaining -= size + 1
+        else:
+            truncated = True
+            preview = _output_preview(output, budget)
+            if preview is not None:
+                previews[index] = preview
+                remaining -= len(_output_encoder.encode(preview)) + 1
+
+    return [preview for preview in previews if preview is not None], truncated
+
+
 def cell_result(
-    path: Path, index: int, cell: NotebookNode, *, include_outputs: bool = False, diff: Optional[str] = None
+    path: Path,
+    index: int,
+    cell: NotebookNode,
+    *,
+    include_outputs: bool = False,
+    max_output_chars: int = DEFAULT_MAX_OUTPUT_CHARS,
+    diff: Optional[str] = None,
 ) -> CellResult:
     cell_id = cast(str, cell["id"])
     cell_type = cast(CellType, cell["cell_type"])
     data = cast(dict[str, object], cell)
-    if not include_outputs and "outputs" in data:
+    outputs_truncated = False
+    if "outputs" in data:
         data = data.copy()
-        del data["outputs"]
+        if include_outputs:
+            outputs = cast(list[dict[str, Any]], data["outputs"])
+            data["outputs"], outputs_truncated = _limit_outputs(outputs, max_output_chars)
+        else:
+            del data["outputs"]
     uri = CELL_URI_TEMPLATE.format(path=quote(str(path), safe=""), cell_id=quote(cell_id, safe=""))
-    return CellResult(index, cell_id, cell_type, data, uri, _content_hash(cell), diff)
+    return CellResult(index, cell_id, cell_type, data, uri, _content_hash(cell), diff, outputs_truncated=outputs_truncated)
 
 
 async def create_notebook_file(path: str) -> Path:

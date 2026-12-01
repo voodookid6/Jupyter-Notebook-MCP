@@ -1,4 +1,4 @@
-from asyncio import Lock
+from asyncio import CancelledError, Lock
 from base64 import urlsafe_b64encode
 from collections.abc import AsyncGenerator, Sequence
 from contextlib import asynccontextmanager
@@ -14,6 +14,7 @@ from uuid import NAMESPACE_URL, uuid5
 from weakref import WeakValueDictionary
 
 import nbformat
+from anyio import CancelScope
 from anyio.to_thread import run_sync
 from nbformat import NotebookNode
 
@@ -130,16 +131,48 @@ def _save_notebook(path: Path, notebook: NotebookNode, original_mtime_ns: int | 
 
 
 @asynccontextmanager
+async def _locked_notebook(path: str) -> AsyncGenerator[tuple[Path, NotebookNode, int], None]:
+    notebook_path = await run_sync(Path(path).resolve)
+    async with notebook_lock(notebook_path):
+        notebook, original_mtime_ns = await run_sync(_load_notebook, notebook_path)
+        yield notebook_path, notebook, original_mtime_ns
+
+
+@asynccontextmanager
 async def open_notebook(
     path: str, *, write: bool = False
 ) -> AsyncGenerator[tuple[Path, NotebookNode], None]:
     """Hold the notebook lock through the operation and save successful writes."""
-    notebook_path = await run_sync(Path(path).resolve)
-    async with notebook_lock(notebook_path):
-        notebook, original_mtime_ns = await run_sync(_load_notebook, notebook_path)
+    async with _locked_notebook(path) as (notebook_path, notebook, original_mtime_ns):
         yield notebook_path, notebook
         if write:
             await run_sync(_save_notebook, notebook_path, notebook, original_mtime_ns)
+
+
+@asynccontextmanager
+async def open_notebook_for_execution(
+    path: str, targets: Sequence[CellTarget]
+) -> AsyncGenerator[tuple[Path, NotebookNode, dict[int, NotebookNode]], None]:
+    """Validate an execution batch and save its results when execution ends."""
+    async with _locked_notebook(path) as (notebook_path, notebook, original_mtime_ns):
+        selected = checked_cells(cast(list[NotebookNode], notebook["cells"]), targets)
+        if any(cell["cell_type"] != "code" for cell in selected.values()):
+            raise ValueError("Only code cells can be executed")
+
+        execution_error: BaseException | None = None
+        try:
+            yield notebook_path, notebook, selected
+        except BaseException as error:
+            execution_error = error
+            raise
+        finally:
+            try:
+                with CancelScope(shield=True):
+                    await run_sync(_save_notebook, notebook_path, notebook, original_mtime_ns)
+            except (Exception, CancelledError) as save_error:
+                if execution_error is None or isinstance(execution_error, GeneratorExit):
+                    raise
+                execution_error.add_note(f"Could not save notebook: {save_error}")
 
 
 @asynccontextmanager

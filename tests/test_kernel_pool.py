@@ -1,0 +1,113 @@
+import asyncio
+from pathlib import Path
+from unittest import IsolatedAsyncioTestCase
+from unittest.mock import AsyncMock, Mock, patch
+
+from anyio import CancelScope
+from nbformat import NotebookNode
+
+from jupyter_notebook_mcp._kernel_pool import KernelPool
+
+
+class KernelCleanupTests(IsolatedAsyncioTestCase):
+    def setUp(self) -> None:
+        self.path = Path("test.ipynb")
+        self.notebook = NotebookNode()
+        self.manager = Mock(
+            is_alive=AsyncMock(return_value=True),
+            shutdown_kernel=AsyncMock(),
+            interrupt_kernel=AsyncMock(),
+        )
+        self.client = Mock(
+            async_start_new_kernel=AsyncMock(),
+            async_start_new_kernel_client=AsyncMock(),
+        )
+        self.enterContext(patch(
+            "jupyter_notebook_mcp._kernel_pool._make_manager",
+            return_value=(self.manager, Path("python")),
+        ))
+        self.enterContext(patch(
+            "jupyter_notebook_mcp._kernel_pool._NotebookClient",
+            return_value=self.client,
+        ))
+
+    async def test_failed_shutdown_is_retried_before_starting_a_new_kernel(self) -> None:
+        self.manager.shutdown_kernel.side_effect = [RuntimeError("shutdown failed"), None, None]
+        async with asyncio.TaskGroup() as tasks:
+            pool = KernelPool(tasks)
+            try:
+                async with pool.use_kernel(self.path, self.notebook):
+                    pass
+                with self.assertRaisesRegex(RuntimeError, "shutdown failed"):
+                    await pool.stop(self.path)
+                self.assertFalse(await pool.interrupt(self.path))
+                self.manager.interrupt_kernel.assert_not_awaited()
+                async with pool.use_kernel(self.path, self.notebook) as (_, fresh):
+                    self.assertTrue(fresh)
+                self.assertEqual(self.manager.shutdown_kernel.await_count, 2)
+                self.assertEqual(self.client.async_start_new_kernel.await_count, 2)
+            finally:
+                await pool.close()
+
+    async def test_cancelled_stop_finishes_shutdown_and_close_joins_it(self) -> None:
+        started = asyncio.Event()
+        finish = asyncio.Event()
+
+        async def shutdown(*, now: bool) -> None:
+            started.set()
+            await finish.wait()
+
+        self.manager.shutdown_kernel.side_effect = shutdown
+        async with asyncio.TaskGroup() as tasks:
+            pool = KernelPool(tasks)
+            async with pool.use_kernel(self.path, self.notebook):
+                pass
+            stop = asyncio.create_task(pool.stop(self.path))
+            try:
+                await asyncio.wait_for(started.wait(), timeout=2)
+                stop.cancel()
+                close = tasks.create_task(pool.close())
+                await asyncio.sleep(0)
+                stop.cancel()
+                await asyncio.sleep(0)
+                self.assertFalse(stop.done())
+                self.assertFalse(close.done())
+            finally:
+                finish.set()
+                with self.assertRaises(asyncio.CancelledError):
+                    await stop
+            self.assertIsNone(await close)
+            self.assertFalse(await pool.stop(self.path))
+            self.manager.shutdown_kernel.assert_awaited_once_with(now=True)
+
+    async def test_shutdown_completes_in_a_cancelled_anyio_scope(self) -> None:
+        async with asyncio.TaskGroup() as tasks:
+            pool = KernelPool(tasks)
+            async with pool.use_kernel(self.path, self.notebook):
+                pass
+            with CancelScope() as scope:
+                scope.cancel()
+                self.assertTrue(await pool.stop(self.path))
+            self.manager.shutdown_kernel.assert_awaited_once_with(now=True)
+            self.assertFalse(await pool.stop(self.path))
+
+    async def test_cleanup_failure_preserves_the_startup_or_execution_error(self) -> None:
+        for stage in ("startup", "execution"):
+            with self.subTest(stage=stage):
+                original_error = ValueError(stage)
+                self.client.async_start_new_kernel_client.side_effect = (
+                    original_error if stage == "startup" else None
+                )
+                self.manager.shutdown_kernel.reset_mock()
+                self.manager.shutdown_kernel.side_effect = [RuntimeError("shutdown failed"), None]
+                async with asyncio.TaskGroup() as tasks:
+                    pool = KernelPool(tasks)
+                    try:
+                        with self.assertLogs("jupyter_notebook_mcp._kernel_pool", level="ERROR"):
+                            with self.assertRaises(ValueError) as caught:
+                                async with pool.use_kernel(self.path, self.notebook):
+                                    raise original_error
+                        self.assertIs(caught.exception, original_error)
+                    finally:
+                        await pool.close()
+                    self.assertEqual(self.manager.shutdown_kernel.await_count, 2)

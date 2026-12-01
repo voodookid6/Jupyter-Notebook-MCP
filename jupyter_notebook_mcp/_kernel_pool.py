@@ -10,6 +10,7 @@ from subprocess import DEVNULL
 from sys import executable
 from typing import Protocol, cast
 
+from anyio import CancelScope
 from fastmcp.server.lifespan import lifespan
 from jupyter_client.kernelspec import KernelSpec, KernelSpecManager, NoSuchKernel
 from jupyter_client.manager import AsyncKernelManager
@@ -120,6 +121,7 @@ class _Kernel:
     client: _NotebookClient
     executable: Path
     idle_task: asyncio.Task[None] | None = None
+    shutdown_task: asyncio.Task[None] | None = None
 
 
 class KernelPool:
@@ -139,11 +141,12 @@ class KernelPool:
         requested = _python_path(python_executable) if python_executable is not None else None
         kernel = self._kernels.get(path)
         if kernel is not None:
-            if requested is not None and requested != kernel.executable:
-                raise ValueError("Stop the notebook's kernel before changing python_executable")
-            self._cancel_idle(kernel)
-            if await kernel.manager.is_alive():
-                return kernel, False
+            if kernel.shutdown_task is None:
+                if requested is not None and requested != kernel.executable:
+                    raise ValueError("Stop the notebook's kernel before changing python_executable")
+                self._cancel_idle(kernel)
+                if await kernel.manager.is_alive() and kernel.shutdown_task is None:
+                    return kernel, False
             await self.stop(path)
 
         configured = getenv(_PYTHON_SETTING)
@@ -157,7 +160,7 @@ class KernelPool:
             await client.async_start_new_kernel(cwd=str(path.parent), stdout=DEVNULL, stderr=DEVNULL)
             await client.async_start_new_kernel_client()
         except BaseException:
-            await self.stop(path)
+            await self._stop_after_failure(path)
             raise
         return kernel, True
 
@@ -170,16 +173,30 @@ class KernelPool:
         try:
             yield kernel.client, started
         except BaseException:
-            await self.stop(path)
+            await self._stop_after_failure(path)
             raise
         else:
             kernel.idle_task = self._idle_tasks.create_task(self._expire(path, kernel))
 
+    async def _stop_after_failure(self, path: Path) -> None:
+        try:
+            await self.stop(path)
+        except (Exception, asyncio.CancelledError):
+            _logger.exception("Failed to clean up kernel for %s", path)
+
     async def stop(self, path: Path) -> bool:
-        kernel = self._kernels.pop(path, None)
+        kernel = self._kernels.get(path)
         if kernel is None:
             return False
-        self._cancel_idle(kernel)
+        task = kernel.shutdown_task
+        if task is None or task.done():
+            self._cancel_idle(kernel)
+            task = asyncio.create_task(self._shutdown(path, kernel))
+            kernel.shutdown_task = task
+        await self._wait_for_cleanup(task)
+        return True
+
+    async def _shutdown(self, path: Path, kernel: _Kernel) -> None:
         client = kernel.client.kc
         if client is not None:
             client.stop_channels()
@@ -187,7 +204,25 @@ class KernelPool:
             await kernel.manager.shutdown_kernel(now=True)
         else:
             await kernel.manager.cleanup_resources()
-        return True
+        del self._kernels[path]
+
+    @staticmethod
+    async def _wait_for_cleanup(task: asyncio.Task[None]) -> None:
+        cancellation = None
+        # Shield both AnyIO cancel scopes and direct asyncio task cancellation.
+        with CancelScope(shield=True):
+            while not task.done():
+                try:
+                    await asyncio.shield(task)
+                except asyncio.CancelledError as error:
+                    cancellation = error
+                except Exception:
+                    break
+        if cancellation is not None:
+            if not task.cancelled() and (error := task.exception()) is not None:
+                _logger.error("Kernel cleanup failed during cancellation", exc_info=error)
+            raise cancellation
+        task.result()
 
     async def interrupt(self, path: Path) -> bool:
         """Interrupt the notebook's running kernel without stopping it.
@@ -197,15 +232,23 @@ class KernelPool:
         false if none is running.
         """
         kernel = self._kernels.get(path)
-        if kernel is None:
+        if kernel is None or kernel.shutdown_task is not None:
             return False
-        if not await kernel.manager.is_alive():
+        if not await kernel.manager.is_alive() or kernel.shutdown_task is not None:
             return False
         await kernel.manager.interrupt_kernel()
         return True
 
     async def close(self) -> None:
-        await asyncio.gather(*(self.stop(path) for path in tuple(self._kernels)))
+        await self._wait_for_cleanup(asyncio.create_task(self._close_kernels()))
+
+    async def _close_kernels(self) -> None:
+        results = await asyncio.gather(
+            *(self.stop(path) for path in tuple(self._kernels)), return_exceptions=True,
+        )
+        errors = [result for result in results if isinstance(result, BaseException)]
+        if errors:
+            raise BaseExceptionGroup("Failed to clean up kernels", errors)
 
     def _cancel_idle(self, kernel: _Kernel) -> None:
         if kernel.idle_task is not None:

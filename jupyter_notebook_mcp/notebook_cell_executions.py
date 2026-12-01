@@ -12,9 +12,8 @@ from ._notebook_store import (
     CellResult,
     CellTarget,
     cell_result,
-    checked_cells,
     notebook_lock,
-    open_notebook,
+    open_notebook_for_execution,
     validate_notebook_path,
 )
 
@@ -77,44 +76,52 @@ async def execute_cells(
     *,
     timeout: int = _DEFAULT_TIMEOUT_SECONDS,
     python_executable: str | None = None,
+    continue_on_error: bool = False,
 ) -> AsyncIterator[ExecutedCell]:
     """Execute several code cells in request order on the same notebook kernel.
 
     Every target must select a distinct code cell by `index` or `cell_id` and
     supply its current `content_hash`. The server checks the whole batch before
-    running any code and saves the outputs together. Cell errors are recorded
-    as outputs and execution continues with the next cell. A timeout ends the
-    batch and stops the kernel.
+    running any code. By default, the batch ends when a cell's final output is
+    an error. A timeout ends the batch and stops the kernel. The notebook is
+    saved once at the end, including outputs collected before a failure.
 
     Args:
         path: Path to an existing .ipynb file on the server.
         targets: Nonempty list of code cell selectors and their source hashes.
         timeout: Maximum execution time in seconds for each cell. Defaults to 60.
         python_executable: Absolute path to the client's Python on the server.
+        continue_on_error: Continue to later targets after a cell error. Defaults to false.
 
     Returns:
-        One result per target, in request order, with saved outputs and a
-        source hash. If the batch started the kernel, only the first result
+        One result per processed target, in request order, with saved outputs
+        and a source hash. If the batch started the kernel, only the first result
         has `fresh_kernel` set to true.
     """
     if timeout <= 0:
         raise ValueError("Cell timeout must be a positive number of seconds")
-    async with open_notebook(path, write=True) as (notebook_path, notebook):
-        cells = cast(list[NotebookNode], notebook["cells"])
-        selected = checked_cells(cells, targets)
-        if any(cell["cell_type"] != "code" for cell in selected.values()):
-            raise ValueError("Only code cells can be executed")
+    async with open_notebook_for_execution(path, targets) as (notebook_path, notebook, selected):
         pool = cast(KernelPool, ctx.lifespan_context["kernels"])
         async with pool.use_kernel(notebook_path, notebook, python_executable) as (client, started):
             client.use_notebook(notebook)
             client.timeout = timeout
             for offset, (index, cell) in enumerate(selected.items()):
+                previous_outputs = cell.get("outputs")
                 executed = await client.async_execute_cell(cell, index)
+                outputs = cast(list[NotebookNode] | None, executed.get("outputs"))
+                # NBClient replaces outputs only when the cell runs.
+                failed = bool(
+                    outputs
+                    and outputs is not previous_outputs
+                    and outputs[-1]["output_type"] == "error"
+                )
                 result = cell_result(notebook_path, index, executed, include_outputs=True)
                 yield ExecutedCell(
                     result.index, result.cell_id, result.cell_type, result.cell,
                     result.uri, result.content_hash, None, started and offset == 0
                 )
+                if failed and not continue_on_error:
+                    break
 
 
 async def stop_kernel(ctx: Context, path: str) -> StoppedKernel:

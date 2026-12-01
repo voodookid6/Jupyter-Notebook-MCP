@@ -8,7 +8,7 @@ from fastmcp import Client
 from mcp.types import TextContent
 from nbformat import NotebookNode
 
-from jupyter_notebook_mcp._notebook_store import NotebookWriter, notebook_format
+from jupyter_notebook_mcp._notebook_store import CellTarget, NotebookWriter, notebook_format, open_notebook_for_execution
 from jupyter_notebook_mcp.server import mcp
 from tests._support import NotebookTestCase, call_cell, call_tool_as, write_notebook
 from jupyter_notebook_mcp.notebook_file_tools import MovedCell
@@ -242,6 +242,19 @@ class NotebookFileToolTests(NotebookTestCase):
         assert isinstance(error, TextContent)
         self.assertIn("Notebook changed on disk", error.text)
         self.assertEqual(self.path.read_bytes(), external_contents)
+
+    async def test_execution_context_preserves_the_error_if_the_final_save_fails(self) -> None:
+        async with Client(mcp) as client:
+            original = await call_cell(client, "read_cell", self.path, index=0)
+        target = CellTarget(original.content_hash, index=0)
+        execution_error = RuntimeError("execution failed")
+        with patch.object(notebook_format, "write", side_effect=OSError("save failed")) as write:
+            with self.assertRaises(RuntimeError) as caught:
+                async with open_notebook_for_execution(str(self.path), [target]):
+                    raise execution_error
+        write.assert_called_once()
+        self.assertIs(caught.exception, execution_error)
+        self.assertEqual(execution_error.__notes__, ["Could not save notebook: save failed"])
 
     async def test_remove_requires_a_current_hash_and_persists_by_id_and_index(self) -> None:
         async with Client(mcp) as client:

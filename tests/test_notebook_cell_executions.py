@@ -99,14 +99,13 @@ class NotebookExecutionTests(NotebookTestCase):
             self.assertEqual(restarted.structured_content["cell"]["outputs"][0]["ename"], "NameError")
 
     async def test_execution_timeout_applies_to_each_cell(self) -> None:
-        write_notebook(self.path, source="from time import sleep\nsleep(5)")
+        write_notebook(self.path, source="from time import sleep\nprint('partial', flush=True)\nsleep(5)")
         path_arg = {"path": str(self.path)}
         async with Client(mcp) as client:
             slow = await call_cell(client, "read_cell", self.path, index=0)
-            quick = await call_cell(client, "add_cell", self.path, source="pass")
+            quick = await call_cell(client, "add_cell", self.path, source="print('quick')")
             slow_target = {"index": 0, "content_hash": slow.content_hash}
             quick_target = {"cell_id": quick.cell_id, "content_hash": quick.content_hash}
-            before = self.path.read_bytes()
 
             for tool, args in (
                 ("execute_cell", slow_target),
@@ -119,7 +118,11 @@ class NotebookExecutionTests(NotebookTestCase):
                     assert isinstance(error, TextContent)
                     self.assertIn("timed out", error.text)
                     self.assertIn("sleep(5)", error.text)
-                    self.assertEqual(self.path.read_bytes(), before)
+                    timed_out_cell = await call_cell(client, "read_cell", self.path, index=0, include_outputs=True)
+                    self.assertEqual(timed_out_cell.cell["outputs"][0]["text"], "partial\n")
+                    if tool == "execute_cells":
+                        saved = await call_cell(client, "read_cell", self.path, cell_id=quick.cell_id, include_outputs=True)
+                        self.assertEqual(saved.cell["outputs"][0]["text"], "quick\n")
                     stopped = await client.call_tool("stop_kernel", path_arg)
                     self.assertEqual(stopped.structured_content, {"stopped": False})
 
@@ -246,7 +249,7 @@ class NotebookExecutionTests(NotebookTestCase):
             self.assertEqual(rerun["cell"]["outputs"], [])
             self.assertEqual(update["cell"]["outputs"], [])
 
-    async def test_execute_cells_checks_every_target_then_runs_in_request_order(self) -> None:
+    async def test_execute_cells_continue_on_error_runs_later_targets_in_request_order(self) -> None:
         write_notebook(self.path, source="print(value)")
         async with Client(mcp) as client:
             reader = await call_cell(client, "read_cell", self.path, index=0)
@@ -267,7 +270,8 @@ class NotebookExecutionTests(NotebookTestCase):
             self.assertEqual(stopped.structured_content, {"stopped": False})
 
             executed = await client.call_tool(
-                "execute_cells", {**path_arg, "targets": [setup_target, failing_target, reader_target]},
+                "execute_cells",
+                {**path_arg, "targets": [setup_target, failing_target, reader_target], "continue_on_error": True},
             )
             assert executed.structured_content is not None
             first, second, third = executed.structured_content["result"]
@@ -278,6 +282,87 @@ class NotebookExecutionTests(NotebookTestCase):
             saved = await call_cell(client, "read_cell", self.path, index=0, include_outputs=True)
             self.assertEqual(saved.cell, third["cell"])
             self.assertEqual(saved.content_hash, reader.content_hash)
+
+    async def test_execute_cells_saves_once_when_the_batch_ends(self) -> None:
+        write_notebook(self.path, source="print('first result')")
+        async with Client(mcp) as client:
+            first = await call_cell(client, "read_cell", self.path, index=0)
+            second = await call_cell(
+                client, "add_cell", self.path,
+                source=(
+                    "import json\n"
+                    "from pathlib import Path\n"
+                    f"notebook = json.loads(Path({str(self.path)!r}).read_text(encoding='utf-8'))\n"
+                    "print(''.join(notebook['cells'][0]['outputs'][0]['text']), end='')"
+                ),
+            )
+            executed = await client.call_tool("execute_cells", {
+                "path": str(self.path),
+                "targets": [
+                    {"cell_id": cell.cell_id, "content_hash": cell.content_hash}
+                    for cell in (first, second)
+                ],
+            })
+            assert executed.structured_content is not None
+            _, reader = executed.structured_content["result"]
+            self.assertEqual(reader["cell"]["outputs"][0]["text"], "1\n")
+            saved = await call_cell(client, "read_cell", self.path, index=0, include_outputs=True)
+            self.assertEqual(saved.cell["outputs"][0]["text"], "first result\n")
+
+    async def test_execute_cells_stops_after_the_first_cell_error_by_default(self) -> None:
+        write_notebook(self.path, source="print('ran')", output="old output\n")
+        async with Client(mcp) as client:
+            first = await call_cell(client, "read_cell", self.path, index=0)
+            failing = await call_cell(
+                client, "add_cell", self.path,
+                source="print('before error')\nraise ValueError('example')",
+            )
+            later = await call_cell(client, "add_cell", self.path, source="print('should not run')")
+            before = await call_cell(client, "read_cell", self.path, cell_id=later.cell_id, include_outputs=True)
+
+            executed = await client.call_tool("execute_cells", {
+                "path": str(self.path),
+                "targets": [
+                    {"cell_id": cell.cell_id, "content_hash": cell.content_hash}
+                    for cell in (first, failing, later)
+                ],
+            })
+            assert executed.structured_content is not None
+            succeeded, failed = executed.structured_content["result"]
+            self.assertEqual([succeeded["cell_id"], failed["cell_id"]], [first.cell_id, failing.cell_id])
+            self.assertEqual(succeeded["cell"]["outputs"][0]["text"], "ran\n")
+            self.assertEqual(failed["cell"]["outputs"][0]["text"], "before error\n")
+            self.assertEqual(failed["cell"]["outputs"][-1]["ename"], "ValueError")
+            for result in (succeeded, failed):
+                saved = await call_cell(
+                    client, "read_cell", self.path, cell_id=result["cell_id"], include_outputs=True,
+                )
+                self.assertEqual(saved.cell, result["cell"])
+            after = await call_cell(client, "read_cell", self.path, cell_id=later.cell_id, include_outputs=True)
+            self.assertEqual(after.cell, before.cell)
+
+    async def test_execute_cells_ignores_saved_error_output_on_skipped_cell(self) -> None:
+        notebook = json.loads(self.path.read_bytes())
+        skipped = notebook["cells"][0]
+        skipped["metadata"]["tags"] = ["skip-execution"]
+        skipped["outputs"] = [{
+            "output_type": "error", "ename": "ValueError", "evalue": "previous run", "traceback": [],
+        }]
+        self.path.write_text(json.dumps(notebook), encoding="utf-8")
+        async with Client(mcp) as client:
+            first = await call_cell(client, "read_cell", self.path, index=0)
+            second = await call_cell(client, "add_cell", self.path, source="print('ran')")
+            executed = await client.call_tool("execute_cells", {
+                "path": str(self.path),
+                "targets": [
+                    {"cell_id": cell.cell_id, "content_hash": cell.content_hash}
+                    for cell in (first, second)
+                ],
+            })
+            assert executed.structured_content is not None
+            skipped_result, executed_result = executed.structured_content["result"]
+            self.assertEqual(skipped_result["cell"]["outputs"], skipped["outputs"])
+            self.assertEqual(executed_result["cell"]["outputs"][0]["text"], "ran\n")
 
     async def test_interrupt_kernel_returns_false_with_no_kernel(self) -> None:
         path_arg = {"path": str(self.path)}

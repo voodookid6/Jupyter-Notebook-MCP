@@ -16,7 +16,7 @@ Cell tools take an existing `.ipynb` path on the server.
 | `remove_cell` | Delete a cell selected by `index` or `cell_id`. Requires `content_hash` and returns the cell's former index and ID. |
 | `remove_cells` | Delete a batch in one save. Each item in `targets` needs an `index` or `cell_id` and a matching `content_hash`. A failed check cancels the batch. |
 | `execute_cell` | Execute a code cell by `index` or `cell_id`. Requires `content_hash` and accepts `timeout` in seconds. Returns the saved outputs and `fresh_kernel`. |
-| `execute_cells` | Execute a batch in request order on one kernel. Each item in `targets` needs an `index` or `cell_id` and a matching `content_hash`. One `timeout` applies to each cell. Returns saved outputs and `fresh_kernel` for each cell. |
+| `execute_cells` | Execute a batch in request order on one kernel. Each item in `targets` needs an `index` or `cell_id` and a matching `content_hash`. One `timeout` applies to each cell. Saves the notebook once when execution ends, including after a failure, and returns outputs and `fresh_kernel` for processed cells. Stops when a cell's final output is an error unless `continue_on_error` is true. |
 | `stop_kernel` | Stop the notebook's kernel. Returns whether a kernel was stopped. |
 | `interrupt_kernel` | Interrupt the notebook's running kernel without stopping it. Returns whether a kernel was interrupted. |
 
@@ -35,7 +35,8 @@ changed or the file was removed, read the latest notebook before retrying. A sav
 preserves the timestamp or occurs between the check and replacement can still be missed.
 
 Execution starts a kernel on demand and reuses it for the same notebook.
-Each cell gets a 60-second execution timeout by default. A timeout stops the kernel.
+Each cell gets a 60-second execution timeout by default. A timeout stops the kernel
+and saves any outputs collected before the timeout.
 `fresh_kernel` is true when a call starts a kernel. For `execute_cells`, that flag
 appears on the first result only.
 

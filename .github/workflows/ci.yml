@@ -56,7 +56,7 @@ jobs:
         if: ${{ !cancelled() && steps.dependencies.outcome == 'success' }}
         run: |
           mkdir -p test-results
-          uv run --locked pytest -n 10 -vv --junitxml=test-results/pytest.xml \
+          uv run --locked pytest -n 10 --junitxml=test-results/pytest.xml \
             -o junit_logging=all -o junit_log_passing_tests=false \
             2>&1 | tee test-results/pytest.log
 

@@ -1,6 +1,7 @@
 .venv/
 .uv-cache/
 .pytest-tmp/
+.pytest-cache/
 __pycache__/
 .vscode/
 work_queue.md

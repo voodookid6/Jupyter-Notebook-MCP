@@ -1,5 +1,5 @@
 from base64 import b64decode, b64encode
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from difflib import unified_diff
 from typing import cast
 
@@ -43,8 +43,8 @@ class CreatedNotebook:
 
 @dataclass(frozen=True)
 class NotebookHeading:
-    index: int
-    level: int
+    index: int = field(metadata={"description": "Zero-based position of the Markdown cell."})
+    level: int = field(metadata={"description": "Markdown heading level from 1 to 6."})
     title: str
 
 
@@ -52,51 +52,40 @@ class NotebookHeading:
 class NotebookOverview:
     cell_count: int
     headings: list[NotebookHeading]
-    description: str | None
+    description: str | None = field(metadata={"description": "Full source of cell 0 if it is Markdown, otherwise null."})
 
 
 @dataclass(frozen=True)
 class EditedCell(CellVersion):
-    diff: str
+    diff: str = field(metadata={"description": "Unified diff from the previous source to the replacement source."})
 
 
 @dataclass(frozen=True)
 class RemovedCell:
-    index: int
+    index: int = field(metadata={"description": "Zero-based cell position before removal."})
     cell_id: str
 
 
 @dataclass(frozen=True)
 class MovedCell:
-    old_index: int
-    new_index: int
+    old_index: int = field(metadata={"description": "Zero-based cell position before the move."})
+    new_index: int = field(metadata={"description": "Final zero-based cell position after the move."})
     cell_id: str
 
 
 async def create_notebook(path: str) -> CreatedNotebook:
-    """Create an empty Jupyter notebook and return its absolute path.
-
-    The parent directory must exist. The requested filename must be unused.
+    """Create an empty notebook at an unused path and return its absolute path.
 
     Args:
-        path: Path for the new .ipynb file on the server.
-
-    Returns:
-        The absolute path of the created notebook.
+        path: New .ipynb path in an existing directory.
     """
     return CreatedNotebook(str(await create_notebook_file(path)))
 
 
 async def notebook_overview(path: str) -> NotebookOverview:
-    """Return the total cell count and section headings of a Jupyter notebook.
+    """Return the cell count and first top-level heading per Markdown cell in notebook order.
 
-    Include the first top-level heading from each Markdown cell in notebook
-    order. Each entry includes the zero-based cell index, heading level, and
-    title. The description is the full source of cell 0 if it is Markdown,
-    otherwise null.
-
-    Args:
-        path: Path to an existing .ipynb file on the server.
+    The description is the full source of cell 0 when it is Markdown.
     """
     async with open_cells(path) as (_, cells):
         description = None
@@ -130,26 +119,16 @@ async def read_cell(
     include_outputs: bool = False,
     max_output_chars: int = DEFAULT_MAX_OUTPUT_CHARS,
 ) -> ReadCellResult:
-    """Read one cell from an existing Jupyter notebook.
+    """Read a cell's full source and `content_hash`. Provide exactly one selector.
 
-    Provide exactly one of `index` or `cell_id`. The result includes the cell's
-    index, ID, type, data, MCP resource URI, and source `content_hash` for
-    `edit_cell` or `remove_cell`. Set `include_outputs` to include stored outputs.
+    Preview entries map to the original `output_indices`. `outputs_truncated`
+    signals clipping or omissions.
 
     Args:
-        path: Path to an existing .ipynb file on the server.
-        index: Zero-based position of the cell to read.
-        cell_id: ID of the cell to read, as returned by a previous tool call.
-        include_outputs: Include text, errors, and image descriptors from saved outputs. Defaults to false.
-        max_output_chars: Character budget for the compact output JSON, at least 2.
-            Set a larger value to read more saved output.
-
-    Returns:
-        The cell data, index, ID, type, resource URI, and source hash. The
-        `outputs_truncated` field indicates when the output preview was shortened.
-        `output_indices` gives the original zero-based notebook index of each
-        entry in `cell.outputs`. Use `read_cell_output` to page through one output
-        or `read_cell_image` when the image itself is needed.
+        index: Zero-based cell position.
+        cell_id: Cell ID.
+        include_outputs: Include saved text, errors, and image descriptors.
+        max_output_chars: Compact output JSON character budget, at least 2.
     """
     if max_output_chars < 2:
         raise ValueError("max_output_chars must be at least 2")
@@ -168,21 +147,12 @@ async def read_cells(
     *,
     include_outputs: bool = False,
 ) -> list[ReadCellResult]:
-    """Read several cells from the same notebook in the order requested.
-
-    Provide either `indices` or `cell_ids`. Each result includes the cell's
-    index, ID, type, data, resource URI, and source hash for edits or removals.
+    """Read full cell sources and hashes in request order. Provide either `indices` or `cell_ids`.
 
     Args:
-        path: Path to an existing .ipynb file on the server.
-        indices: Zero-based positions of the cells to read.
-        cell_ids: IDs of the cells to read.
-        include_outputs: Include text, errors, and image descriptors from saved outputs. Defaults to false.
-
-    Returns:
-        The cell data, selectors, resource URI, and source hash for each target, in request order.
-        Included outputs use the default preview limit for each cell. Each result's
-        `output_indices` maps its preview to the original notebook outputs.
+        indices: Zero-based cell positions.
+        cell_ids: Cell IDs.
+        include_outputs: Include a bounded preview per cell with original output indices.
     """
     if (indices is None) == (cell_ids is None):
         raise ValueError("Provide exactly one of indices or cell_ids")
@@ -207,25 +177,19 @@ async def read_cell_output(
     length: int | None = None,
     max_output_chars: int = DEFAULT_MAX_OUTPUT_CHARS,
 ) -> ReadCellOutput:
-    """Read one saved output by its original index, with a bounded page of text.
+    """Page through one saved output. Provide exactly one cell selector.
 
-    Provide exactly one cell selector. Images are represented by MIME descriptors.
-    Errors are paged as text, starting with the error name and message, followed
-    by the saved traceback. Each call reads the current saved output.
+    Pass `next_offset` as `offset` to continue. Error pages contain the name,
+    message, and traceback in order. Images yield MIME descriptors. Each call
+    reads the current saved output. `output` is null when no preview is available.
 
     Args:
-        path: Path to an existing .ipynb file on the server.
-        output_index: Zero-based position in the cell's saved outputs.
-        index: Zero-based position of the cell.
-        cell_id: ID of the cell.
-        offset: Zero-based character position within the output text. Defaults to 0.
-        length: Optional maximum number of text characters to return.
-        max_output_chars: Budget for the compact output JSON. Defaults to 1,000.
-
-    Returns:
-        The cell and output identifiers, the output page, and `next_offset` for
-        the next page. `next_offset` is null at the end. `output` is null when the
-        saved output has neither plain text, an error, nor an image descriptor.
+        output_index: Original zero-based output position.
+        index: Zero-based cell position.
+        cell_id: Cell ID.
+        offset: Zero-based text character position.
+        length: Maximum text characters to return, if set.
+        max_output_chars: Compact output JSON character budget, at least 2.
     """
     if offset < 0:
         raise ValueError("offset must be non-negative")
@@ -245,17 +209,13 @@ async def read_cell_image(
     index: int | None = None,
     cell_id: str | None = None,
 ) -> ToolResult:
-    """Retrieve one saved image as native MCP image content. Call only when the image itself is needed.
-
-    Provide exactly one cell selector. Use the original output index and the MIME
-    type listed in the preview's image descriptor.
+    """Retrieve one native MCP image only when needed. Provide exactly one cell selector.
 
     Args:
-        path: Path to an existing .ipynb file on the server.
-        output_index: Zero-based position in the cell's saved outputs.
-        mime_type: Exact image MIME type to retrieve, such as image/png.
-        index: Zero-based position of the cell.
-        cell_id: ID of the cell.
+        output_index: Original zero-based output position.
+        mime_type: Exact MIME type from the image descriptor.
+        index: Zero-based cell position.
+        cell_id: Cell ID.
     """
     if not mime_type.startswith("image/"):
         raise ValueError("An image MIME type is required")
@@ -284,20 +244,12 @@ async def add_cell(
     index: int | None = None,
     cell_id: str | None = None,
 ) -> CellVersion:
-    """Insert a cell into an existing Jupyter notebook and save it.
-
-    Provide either `index` or `cell_id` to insert before a cell. Omit both to
-    append. The result includes the new cell's index, ID, and source hash.
+    """Insert a cell before one selector, or append when both selectors are omitted.
 
     Args:
-        path: Path to an existing .ipynb file on the server.
-        source: Full text of the new cell.
-        cell_type: Cell kind. Use code, markdown, or raw. Defaults to code.
-        index: Zero-based insertion position. Use the cell count to append.
-        cell_id: ID of the existing cell to insert before.
-
-    Returns:
-        The new cell's index, ID, and source hash.
+        source: Full source of the new cell.
+        index: Zero-based insertion position. The cell count appends.
+        cell_id: ID of the anchor cell.
     """
     async with open_cells(path, write=True) as (_, cells):
         end = len(cells)
@@ -317,21 +269,13 @@ async def edit_cell(
     index: int | None = None,
     cell_id: str | None = None,
 ) -> EditedCell:
-    """Replace the full source of one existing cell and save the notebook.
-
-    Provide exactly one of `index` or `cell_id` and the hash of the version
-    your edit is based on. If the cell has changed, read it again before
-    editing. The result includes the cell's new source hash.
+    """Replace a cell's full source and return its new hash and diff. Provide exactly one selector.
 
     Args:
-        path: Path to an existing .ipynb file on the server.
-        source: Complete replacement text for the cell's source.
-        content_hash: Hash of the cell source your edit is based on.
-        index: Zero-based position of the cell to edit.
-        cell_id: ID of the cell to edit, as returned by a previous tool call.
-
-    Returns:
-        The cell's index, ID, new source hash, and a source `diff`.
+        source: Complete replacement source.
+        content_hash: Hash of the source your edit is based on.
+        index: Zero-based cell position.
+        cell_id: Cell ID.
     """
     async with open_cells(path, write=True) as (_, cells):
         position = checked_cell_index(cells, index, cell_id, content_hash)
@@ -357,28 +301,24 @@ async def clear_output(
     index: int | None = None,
     cell_id: str | None = None,
 ) -> CellVersion:
-    """Clear one code cell's saved outputs and reset its execution count.
+    """Clear a code cell's saved outputs and reset its execution count. Provide exactly one selector.
 
     Args:
-        path: Path to an existing .ipynb file on the server.
-        content_hash: Current hash of the cell source.
-        index: Zero-based position of the cell. Provide this or cell_id.
-        cell_id: ID of the cell. Provide this or index.
+        content_hash: Current source hash.
+        index: Zero-based cell position.
+        cell_id: Cell ID.
     """
     cleared = await clear_outputs(path, [CellTarget(content_hash, index=index, cell_id=cell_id)])
     return cleared[0]
 
 
 async def clear_outputs(path: str, targets: list[CellTarget]) -> list[CellVersion]:
-    """Clear saved outputs and reset execution counts for multiple code cells.
+    """Clear saved outputs and reset execution counts in one save after validating every target.
 
-    Each target needs an index or cell ID and its current content hash.
-    All targets are validated before any outputs are cleared. Cell indices, IDs,
-    and source hashes are returned in request order.
+    Results follow request order.
 
     Args:
-        path: Path to an existing .ipynb file on the server.
-        targets: Nonempty list of distinct code cells and their source hashes.
+        targets: Nonempty list of distinct code cells, each with one selector and its current source hash.
     """
     async with open_cells(path, write=True) as (_, cells):
         selected = checked_cells(cells, targets)
@@ -397,20 +337,13 @@ async def move_cell(
     index: int | None = None,
     cell_id: str | None = None,
 ) -> MovedCell:
-    """Move one cell to a new position and save the notebook.
-
-    Provide exactly one of `index` or `cell_id` and the current source hash.
-    The result contains the cell's ID and its former and new indices.
+    """Move one cell and return its old and new positions. Provide exactly one selector.
 
     Args:
-        path: Path to an existing .ipynb file on the server.
-        content_hash: Hash of the cell source your move is based on.
+        content_hash: Current source hash.
         new_index: Final zero-based position, from 0 through the cell count minus 1.
-        index: Zero-based position of the cell to move.
-        cell_id: ID of the cell to move, as returned by a previous tool call.
-
-    Returns:
-        The moved cell's ID, old index, and new index.
+        index: Zero-based cell position.
+        cell_id: Cell ID.
     """
     async with open_cells(path, write=True) as (_, cells):
         position = checked_cell_index(cells, index, cell_id, content_hash)
@@ -426,37 +359,22 @@ async def remove_cell(
     index: int | None = None,
     cell_id: str | None = None,
 ) -> RemovedCell:
-    """Remove one cell and save the notebook.
-
-    Provide exactly one of `index` or `cell_id` and the current source hash.
-    The result contains the removed cell's ID and its former index.
+    """Remove one cell and return its ID and former position. Provide exactly one selector.
 
     Args:
-        path: Path to an existing .ipynb file on the server.
-        content_hash: Hash of the cell source your removal is based on.
-        index: Zero-based position of the cell to remove.
-        cell_id: ID of the cell to remove, as returned by a previous tool call.
-
-    Returns:
-        The removed cell's ID and its original index.
+        content_hash: Current source hash.
+        index: Zero-based cell position.
+        cell_id: Cell ID.
     """
     removed = await remove_cells(path, [CellTarget(content_hash, index=index, cell_id=cell_id)])
     return removed[0]
 
 
 async def remove_cells(path: str, targets: list[CellTarget]) -> list[RemovedCell]:
-    """Remove several cells from the same notebook in one save.
-
-    Each target needs an `index` or `cell_id` and its current `content_hash`.
-    All targets must be distinct and valid for the batch to be saved. Results
-    give the removed IDs and their original indices in request order.
+    """Remove cells in one save after validating every target. Results follow request order.
 
     Args:
-        path: Path to an existing .ipynb file on the server.
-        targets: Nonempty list of cells to remove and their source hashes.
-
-    Returns:
-        Removed cell IDs and original indices, in request order.
+        targets: Nonempty list of distinct cells, each with one selector and its current source hash.
     """
     if not targets:
         raise ValueError("Provide at least one cell to remove")

@@ -6,7 +6,7 @@ from asyncio import create_subprocess_exec
 from bisect import bisect_left
 from collections import OrderedDict
 from collections.abc import Iterator, Sequence
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from itertools import islice
 from json import JSONDecodeError, dumps, load, loads
 from pathlib import Path
@@ -29,19 +29,21 @@ _MAX_SEARCH_CHECKPOINTS = 128
 
 @dataclass(frozen=True)
 class CellSearchMatch:
-    index: int
+    index: int = field(metadata={"description": "Zero-based cell position in the notebook."})
     cell_id: str
-    line_number: int
+    line_number: int = field(metadata={"description": "One-based line number within the cell source or output text."})
     line: str
-    output_index: int | None
-    line_truncated: bool
+    output_index: int | None = field(metadata={"description": "Original zero-based output position, or null for a source match."})
+    line_truncated: bool = field(metadata={"description": "True if the returned line was clipped around the match."})
 
 
 @dataclass(frozen=True)
 class CellSearchResult:
     matches: list[CellSearchMatch]
-    truncated: bool
-    next_offset: int | None = None
+    truncated: bool = field(metadata={"description": "True if more matching lines are available."})
+    next_offset: int | None = field(
+        default=None, metadata={"description": "Cached offset for the next page of the same search, or null on the last page."},
+    )
 
 
 _NotebookRevision = tuple[int, int, int, int, int]
@@ -69,33 +71,24 @@ async def search_cells(
     regex: bool = False,
     case_sensitive: bool = False,
 ) -> CellSearchResult:
-    """Find lines matching literal text or a regular expression in a notebook.
+    """Find matching lines in cell sources and optionally saved outputs.
 
-    Search is case-insensitive by default. Results are ordered by cell, with source
-    lines before saved outputs for each cell. Line numbers are one-based
-    within the source or output text. Output indices are zero-based and
-    null for source matches. Long lines are clipped around the match. Provide
-    either indices or cell IDs to restrict the search. Omit both to search all
-    cells. An empty list selects no cells. The search holds the notebook lock
-    while the worker reads and scans the saved notebook. The worker times out
-    after five seconds.
+    The search holds the notebook lock. The worker times out after five seconds.
+
+    Results follow notebook order, with source before outputs. Line numbers start at 1.
+    `output_index` is null for source matches. Long lines are clipped around the match.
+    Pass `next_offset` as `offset` with the same query and filters to continue.
+    Restart at offset 0 if the notebook changed or the continuation expired.
 
     Args:
-        path: Path to an existing .ipynb file on the server.
-        query: Nonempty text or a Python regular expression to match within a line.
-        indices: Zero-based positions of the cells to search.
-        cell_ids: IDs of the cells to search.
-        search_outputs: Also search saved stream, error, text, and JSON output. Defaults to false.
-        limit: Maximum matching lines to return, from 1 to 100. Defaults to 20.
-        offset: A cached `next_offset` from this search, or 0 to start over.
-        regex: Interpret the query as a regular expression. Defaults to false.
-        case_sensitive: Match letter case. Defaults to false.
-
-    Returns:
-        Matches with cell indices and IDs. When `truncated` is true, pass
-        `next_offset` as `offset` with the same query and filters to get the next
-        page. `next_offset` is null on the last page. If the saved notebook
-        changed or the continuation is missing from the cache, restart at offset 0.
+        query: Nonempty literal text or Python regular expression.
+        indices: Zero-based cell positions. Provide either indices or cell_ids, or omit both for all cells. An empty list selects no cells.
+        cell_ids: Cell IDs.
+        search_outputs: Include saved stream, error, text, and JSON output.
+        limit: Maximum matching lines to return, from 1 to 100.
+        offset: Cached continuation offset, or 0 to start over.
+        regex: Treat the query as a regular expression.
+        case_sensitive: Match letter case.
     """
     if not query:
         raise ValueError("Search query must not be empty")

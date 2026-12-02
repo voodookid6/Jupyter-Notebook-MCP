@@ -22,22 +22,28 @@ _DEFAULT_TIMEOUT_SECONDS = 60
 
 @dataclass(frozen=True)
 class ExecutedCell(CellReference):
-    outputs: list[dict[str, Any]]
-    outputs_truncated: bool
-    fresh_kernel: bool
-    skipped: bool
-    failed: bool
-    output_indices: list[int] = field(default_factory=list)
+    outputs: list[dict[str, Any]] = field(metadata={"description": "Bounded preview of text, errors, and image descriptors."})
+    outputs_truncated: bool = field(
+        metadata={"description": "True if an output was clipped or omitted, including rich payloads."},
+    )
+    fresh_kernel: bool = field(
+        metadata={"description": "True when this call started the kernel. In a batch, only the first result can be true."},
+    )
+    skipped: bool = field(metadata={"description": "True if the cell did not run. Its preview comes from saved outputs."})
+    failed: bool = field(metadata={"description": "True if the kernel reported an error for this cell."})
+    output_indices: list[int] = field(
+        default_factory=list, metadata={"description": "Original zero-based index of each entry in outputs, in preview order."},
+    )
 
 
 @dataclass(frozen=True)
 class StoppedKernel:
-    stopped: bool
+    stopped: bool = field(metadata={"description": "True if an existing kernel was stopped."})
 
 
 @dataclass(frozen=True)
 class InterruptedKernel:
-    interrupted: bool
+    interrupted: bool = field(metadata={"description": "True if the interrupt request was sent to the kernel."})
 
 
 async def execute_cell(
@@ -50,24 +56,17 @@ async def execute_cell(
     timeout: int = _DEFAULT_TIMEOUT_SECONDS,
     python_executable: str | None = None,
 ) -> ExecutedCell:
-    """Execute one code cell, save its outputs, and report whether the kernel was fresh.
-
-    The kernel starts on demand and keeps its variables and imports across
-    calls for this notebook. Provide the current hash and exactly one selector.
+    """Run one code cell on the notebook's kernel, save its outputs, and return a preview.
+    Provide exactly one selector. `fresh_kernel` signals startup, `skipped` signals
+    that the cell did not run, and `failed` signals a kernel-reported error.
+    A timeout stops the kernel.
 
     Args:
-        path: Path to an existing .ipynb file on the server.
-        content_hash: Hash of the cell source to execute.
-        index: Zero-based position of the code cell to execute.
-        cell_id: ID of the code cell to execute.
-        timeout: Maximum execution time in seconds for this cell. Defaults to 60.
+        content_hash: Current source hash.
+        index: Zero-based cell position.
+        cell_id: Cell ID.
+        timeout: Maximum execution time in seconds.
         python_executable: Absolute path to the client's Python on the server.
-
-    Returns:
-        The cell's index, ID, text, errors, image descriptors, and execution flags. `output_indices`
-        gives the original zero-based notebook index of each previewed output. `fresh_kernel`
-        marks kernel startup, `skipped` marks a cell that did not run, and
-        `failed` marks a kernel-reported error. Use read_cell for saved cell data.
     """
     target = CellTarget(content_hash, index=index, cell_id=cell_id)
     executed = [
@@ -85,26 +84,15 @@ async def execute_cells(
     python_executable: str | None = None,
     continue_on_error: bool = False,
 ) -> AsyncIterator[ExecutedCell]:
-    """Execute several code cells in request order on the same notebook kernel.
-
-    Every target must select a distinct code cell by `index` or `cell_id` and
-    supply its current `content_hash`. The server checks the whole batch before
-    running any code. By default, the batch ends when the kernel reports a cell
-    error. A timeout ends the batch and stops the kernel. The notebook is
-    saved once at the end, including outputs collected before a failure.
+    """Run code cells in request order on one kernel. Validate all targets first and
+    save once, including outputs collected before a failure. A timeout ends the
+    batch and stops the kernel. Only the first result can report `fresh_kernel`.
 
     Args:
-        path: Path to an existing .ipynb file on the server.
-        targets: Nonempty list of code cell selectors and their source hashes.
-        timeout: Maximum execution time in seconds for each cell. Defaults to 60.
+        targets: Nonempty list of distinct code cells, each with one selector and its current source hash.
+        timeout: Maximum execution time in seconds per cell.
         python_executable: Absolute path to the client's Python on the server.
-        continue_on_error: Continue to later targets after a cell error. Defaults to false.
-
-    Returns:
-        Cell indices, IDs, text, errors, image descriptors, and execution flags in request order.
-        Each result's `output_indices` maps its preview to the original notebook outputs.
-        If the batch started the kernel, only the first result has
-        `fresh_kernel` set to true.
+        continue_on_error: Run later cells after a kernel-reported cell error.
     """
     if timeout <= 0:
         raise ValueError("Cell timeout must be a positive number of seconds")
@@ -140,16 +128,7 @@ async def execute_cells(
 
 
 async def stop_kernel(ctx: Context, path: str) -> StoppedKernel:
-    """Stop the notebook's kernel and discard its variables and imports.
-
-    The next execution starts a fresh kernel on demand.
-
-    Args:
-        path: Path to the notebook whose kernel should stop.
-
-    Returns:
-        A result with `stopped` set to true if a kernel was stopped.
-    """
+    """Stop the notebook's kernel and discard its variables and imports. The next execution starts a fresh kernel."""
     notebook_path = await run_sync(Path(path).resolve)
     validate_notebook_path(notebook_path)
     pool = cast(KernelPool, ctx.lifespan_context["kernels"])
@@ -158,17 +137,7 @@ async def stop_kernel(ctx: Context, path: str) -> StoppedKernel:
 
 
 async def interrupt_kernel(ctx: Context, path: str) -> InterruptedKernel:
-    """Interrupt the notebook's running kernel without stopping it.
-
-    Sends a SIGINT-style interrupt so the currently executing cell stops.
-    Variables and imports are preserved.
-
-    Args:
-        path: Path to the notebook whose kernel should interrupt.
-
-    Returns:
-        A result with `interrupted` set to true if a kernel was interrupted.
-    """
+    """Send an interrupt request to the notebook's kernel. `interrupted` reports delivery of the request."""
     notebook_path = await run_sync(Path(path).resolve)
     validate_notebook_path(notebook_path)
     pool = cast(KernelPool, ctx.lifespan_context["kernels"])

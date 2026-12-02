@@ -59,30 +59,36 @@ _output_encoder = JSONEncoder(ensure_ascii=False, separators=(",", ":"))
 
 @dataclass(frozen=True)
 class CellReference:
-    index: int
+    index: int = field(metadata={"description": "Zero-based cell position in the notebook."})
     cell_id: str
 
 
 @dataclass(frozen=True)
 class CellVersion(CellReference):
-    content_hash: str
+    content_hash: str = field(metadata={"description": "Source hash to pass when changing or executing this cell."})
 
 
 @dataclass(frozen=True)
 class ReadCellResult(CellVersion):
     cell_type: CellType
-    cell: dict[str, Any]
-    uri: str
-    outputs_truncated: bool = False
-    output_indices: list[int] = field(default_factory=list)
+    cell: dict[str, Any] = field(metadata={"description": "Cell data with full source and any requested output previews."})
+    uri: str = field(metadata={"description": "MCP resource URI for this cell."})
+    outputs_truncated: bool = field(
+        default=False, metadata={"description": "True if a requested output was clipped or omitted, including rich payloads."},
+    )
+    output_indices: list[int] = field(
+        default_factory=list, metadata={"description": "Original zero-based index of each entry in cell.outputs, in preview order."},
+    )
 
 
 @dataclass(frozen=True)
 class ReadCellOutput(CellReference):
-    output_index: int
-    output: dict[str, Any] | None
-    offset: int
-    next_offset: int | None
+    output_index: int = field(metadata={"description": "Original zero-based position in the saved outputs."})
+    output: dict[str, Any] | None = field(
+        metadata={"description": "Text, error text, or image descriptors. Null if no preview is available."},
+    )
+    offset: int = field(metadata={"description": "Requested zero-based text character offset before JSON escaping."})
+    next_offset: int | None = field(metadata={"description": "Offset for the next page, or null at the end of the text."})
 
 
 @dataclass(frozen=True)

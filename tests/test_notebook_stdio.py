@@ -20,6 +20,11 @@ class NotebookStdioTests(NotebookTestCase):
         )
 
         async with Client(transport) as client:
+            instructions = client.instructions
+            assert instructions is not None
+            for term in ("notebook_overview", "search_cells", "read_cells", "content_hash", "edit_cell", "fresh_kernel"):
+                self.assertIn(term, instructions)
+
             tools = await client.list_tools()
             self.assertEqual(
                 {tool.name for tool in tools},
@@ -31,6 +36,34 @@ class NotebookStdioTests(NotebookTestCase):
                     "execute_cells", "interrupt_kernel", "stop_kernel",
                 },
             )
+            read_only = {"notebook_overview", "read_cell", "read_cells", "read_cell_image", "read_cell_output", "search_cells"}
+            additive = {"create_notebook", "add_cell"}
+            idempotent_writes = {"create_notebook", "edit_cell", "clear_output", "clear_outputs", "stop_kernel"}
+            for tool in tools:
+                with self.subTest(tool=tool.name):
+                    self.assertTrue(tool.description)
+                    hints = tool.annotations
+                    assert hints is not None
+                    self.assertIs(hints.read_only_hint, tool.name in read_only)
+                    self.assertIs(hints.destructive_hint, tool.name not in read_only | additive)
+                    self.assertIs(hints.idempotent_hint, tool.name in read_only | idempotent_writes)
+                    self.assertIs(hints.open_world_hint, tool.name in {"execute_cell", "execute_cells"})
+
+            tools_by_name = {tool.name: tool for tool in tools}
+            read_schema = tools_by_name["read_cells"].output_schema
+            assert read_schema is not None
+            read_fields = read_schema["properties"]["result"]["items"]["properties"]
+            self.assertIn("preview order", read_fields["output_indices"]["description"])
+
+            execution_schema = tools_by_name["execute_cells"].output_schema
+            assert execution_schema is not None
+            execution_fields = execution_schema["properties"]["result"]["items"]["properties"]
+            self.assertIn("first result", execution_fields["fresh_kernel"]["description"])
+            self.assertIn("saved outputs", execution_fields["skipped"]["description"])
+
+            search_schema = tools_by_name["search_cells"].output_schema
+            assert search_schema is not None
+            self.assertIn("last page", search_schema["properties"]["next_offset"]["description"])
             overview = await client.call_tool("notebook_overview", {"path": str(self.path)})
             self.assertEqual(overview.structured_content, {"cell_count": 1, "headings": [], "description": None})
             search = await client.call_tool("search_cells", {"path": str(self.path), "query": "print"})

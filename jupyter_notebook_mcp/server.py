@@ -3,7 +3,10 @@ from json import dumps
 
 from fastmcp import FastMCP
 from fastmcp.resources import ResourceSecurity
+from fastmcp.tools import Tool
+from mcp.types import ToolAnnotations
 
+from ._cell_search import search_cells
 from ._kernel_pool import kernel_lifespan
 from ._notebook_store import CELL_URI_TEMPLATE
 from .notebook_cell_executions import (
@@ -25,39 +28,62 @@ from .notebook_file_tools import (
     read_cell_output,
     read_cells,
     remove_cell,
-    remove_cells
+    remove_cells,
 )
 
-from ._cell_search import search_cells
+_INSTRUCTIONS = """Work with saved .ipynb files using paths on the server. Start with notebook_overview
+for the notebook structure or search_cells to locate specific text. Use read_cell
+or read_cells to inspect the full source of relevant cells.
 
+Prefer cell IDs when positions may change. Pass the latest source content_hash
+when editing, moving, removing, clearing outputs, or executing a cell. If the
+hash is stale, reread the cell before retrying. edit_cell replaces the full source.
 
+Use execute_cell for one code cell or execute_cells to run a batch in order. A
+kernel starts on demand and is reused for that notebook, so variables and imports
+persist while it is alive. fresh_kernel signals a new session, so rerun any
+prerequisite cells if needed. Use interrupt_kernel to request an interrupt or
+stop_kernel to discard the kernel and its state.
 
-mcp = FastMCP("jupyter-notebook", lifespan=kernel_lifespan)
-mcp.tool(create_notebook)
-mcp.tool(notebook_overview)
-mcp.tool(read_cell)
-mcp.tool(read_cells)
-mcp.tool(read_cell_output)
-mcp.tool(read_cell_image)
-mcp.tool(search_cells)
-mcp.tool(add_cell)
-mcp.tool(edit_cell)
-mcp.tool(clear_output)
-mcp.tool(clear_outputs)
-mcp.tool(move_cell)
-mcp.tool(remove_cell)
-mcp.tool(remove_cells)
-executed_cell_schema = mcp.add_tool(execute_cell).output_schema
+Execution saves outputs and returns bounded previews. Use output_indices to
+select a saved output, read_cell_output to page through its text, and
+read_cell_image only when you explicitly need the image itself."""
+
+_READ_ONLY = ToolAnnotations(read_only_hint=True, destructive_hint=False, idempotent_hint=True, open_world_hint=False)
+_CREATE = ToolAnnotations(read_only_hint=False, destructive_hint=False, idempotent_hint=True, open_world_hint=False)
+_ADD = ToolAnnotations(read_only_hint=False, destructive_hint=False, idempotent_hint=False, open_world_hint=False)
+_IDEMPOTENT_DESTRUCTIVE = ToolAnnotations(
+    read_only_hint=False, destructive_hint=True, idempotent_hint=True, open_world_hint=False,
+)
+_DESTRUCTIVE = ToolAnnotations(read_only_hint=False, destructive_hint=True, idempotent_hint=False, open_world_hint=False)
+_EXECUTE = ToolAnnotations(read_only_hint=False, destructive_hint=True, idempotent_hint=False, open_world_hint=True)
+
+mcp = FastMCP("jupyter-notebook", instructions=_INSTRUCTIONS, lifespan=kernel_lifespan)
+mcp.tool(create_notebook, annotations=_CREATE)
+mcp.tool(notebook_overview, annotations=_READ_ONLY)
+mcp.tool(read_cell, annotations=_READ_ONLY)
+mcp.tool(read_cells, annotations=_READ_ONLY)
+mcp.tool(read_cell_output, annotations=_READ_ONLY)
+mcp.tool(read_cell_image, annotations=_READ_ONLY)
+mcp.tool(search_cells, annotations=_READ_ONLY)
+mcp.tool(add_cell, annotations=_ADD)
+mcp.tool(edit_cell, annotations=_IDEMPOTENT_DESTRUCTIVE)
+mcp.tool(clear_output, annotations=_IDEMPOTENT_DESTRUCTIVE)
+mcp.tool(clear_outputs, annotations=_IDEMPOTENT_DESTRUCTIVE)
+mcp.tool(move_cell, annotations=_DESTRUCTIVE)
+mcp.tool(remove_cell, annotations=_DESTRUCTIVE)
+mcp.tool(remove_cells, annotations=_DESTRUCTIVE)
+executed_cell_schema = mcp.add_tool(Tool.from_function(execute_cell, annotations=_EXECUTE)).output_schema
 assert executed_cell_schema is not None
 # FastMCP consumes the generator into a list. Wrap it in an MCP structured result.
-mcp.tool(execute_cells, output_schema={
+mcp.tool(execute_cells, annotations=_EXECUTE, output_schema={
     "type": "object",
     "properties": {"result": {"type": "array", "items": executed_cell_schema}},
     "required": ["result"],
     "x-fastmcp-wrap-result": True,
 })
-mcp.tool(interrupt_kernel)
-mcp.tool(stop_kernel)
+mcp.tool(interrupt_kernel, annotations=_DESTRUCTIVE)
+mcp.tool(stop_kernel, annotations=_IDEMPOTENT_DESTRUCTIVE)
 
 
 @mcp.resource(

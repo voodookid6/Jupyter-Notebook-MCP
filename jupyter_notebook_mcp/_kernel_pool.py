@@ -248,6 +248,8 @@ class KernelPool:
                     and "Address already in use" in diagnostic
                     and retries < _MAX_KERNEL_START_RETRIES
                 ):
+                    if self._kernels.get(path) is kernel:
+                        raise RuntimeError("Failed to clean up the previous kernel after a TCP port collision.") from error
                     retries += 1
                     _logger.warning(
                         "Kernel startup hit a TCP port collision for %s; retrying (%d/%d)",

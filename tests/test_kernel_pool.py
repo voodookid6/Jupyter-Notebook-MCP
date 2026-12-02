@@ -95,6 +95,36 @@ class KernelCleanupTests(IsolatedAsyncioTestCase):
                 finally:
                     await pool.close()
 
+    async def test_port_collision_with_failed_cleanup_leaves_kernel_tracked(self) -> None:
+        startup_error = RuntimeError("kernel died during startup")
+        self.client.async_start_new_kernel_client.side_effect = startup_error
+        self.manager.shutdown_kernel.side_effect = [RuntimeError("shutdown failed"), None]
+        stderr = Mock(
+            open=AsyncMock(side_effect=lambda: os.open(os.devnull, os.O_WRONLY)),
+            diagnostic=Mock(return_value="zmq.error.ZMQError: Address already in use"),
+            close=AsyncMock(),
+        )
+        with patch("jupyter_notebook_mcp._kernel_pool.KernelStderr", return_value=stderr):
+            async with asyncio.TaskGroup() as tasks:
+                pool = KernelPool(tasks)
+                try:
+                    with self.assertLogs("jupyter_notebook_mcp._kernel_pool", level="ERROR"):
+                        with self.assertRaisesRegex(RuntimeError, "Failed to clean up the previous kernel") as raised:
+                            async with pool.use_kernel(self.path, self.notebook):
+                                self.fail("A port collision should prevent this kernel from being used")
+
+                    self.assertIs(raised.exception.__cause__, startup_error)
+                    self.make_manager.assert_called_once()
+                    self.manager.shutdown_kernel.assert_awaited_once_with(now=True)
+                    stderr.close.assert_not_awaited()
+
+                    self.assertTrue(await pool.stop(self.path))
+                    self.assertEqual(self.manager.shutdown_kernel.await_count, 2)
+                    stderr.close.assert_awaited_once()
+                    self.assertFalse(await pool.stop(self.path))
+                finally:
+                    await pool.close()
+
     async def test_cancelled_stop_finishes_shutdown_and_close_joins_it(self) -> None:
         started = asyncio.Event()
         finish = asyncio.Event()

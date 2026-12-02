@@ -1,8 +1,11 @@
+from base64 import b64decode, b64encode
 from dataclasses import dataclass
 from difflib import unified_diff
 from typing import cast
 
+from fastmcp.tools import ToolResult
 from markdown_it import MarkdownIt
+from mcp.types import ImageContent
 
 from ._notebook_store import (
     DEFAULT_MAX_OUTPUT_CHARS,
@@ -134,7 +137,7 @@ async def read_cell(
         path: Path to an existing .ipynb file on the server.
         index: Zero-based position of the cell to read.
         cell_id: ID of the cell to read, as returned by a previous tool call.
-        include_outputs: Include stored code cell outputs. Defaults to false.
+        include_outputs: Include text, errors, and image descriptors from saved outputs. Defaults to false.
         max_output_chars: Character budget for the compact output JSON, at least 2.
             Set a larger value to read more saved output.
 
@@ -142,7 +145,7 @@ async def read_cell(
         The cell data, index, ID, type, resource URI, and source hash. The
         `outputs_truncated` field indicates when the output preview was shortened.
         `output_indices` gives the original zero-based notebook index of each
-        entry in `cell.outputs`.
+        entry in `cell.outputs`. Use `read_cell_image` only when the image itself is needed.
     """
     if max_output_chars < 2:
         raise ValueError("max_output_chars must be at least 2")
@@ -170,7 +173,7 @@ async def read_cells(
         path: Path to an existing .ipynb file on the server.
         indices: Zero-based positions of the cells to read.
         cell_ids: IDs of the cells to read.
-        include_outputs: Include stored code cell outputs. Defaults to false.
+        include_outputs: Include text, errors, and image descriptors from saved outputs. Defaults to false.
 
     Returns:
         The cell data, selectors, resource URI, and source hash for each target, in request order.
@@ -188,6 +191,48 @@ async def read_cells(
             read_cell_result(notebook_path, position, cells[position], include_outputs=include_outputs)
             for position in positions
         ]
+
+
+async def read_cell_image(
+    path: str,
+    output_index: int,
+    mime_type: str,
+    index: int | None = None,
+    cell_id: str | None = None,
+) -> ToolResult:
+    """Retrieve one saved image as native MCP image content. Call only when the image itself is needed.
+
+    Provide exactly one cell selector. Use the original output index and the MIME
+    type listed in the preview's image descriptor.
+
+    Args:
+        path: Path to an existing .ipynb file on the server.
+        output_index: Zero-based position in the cell's saved outputs.
+        mime_type: Exact image MIME type to retrieve, such as image/png.
+        index: Zero-based position of the cell.
+        cell_id: ID of the cell.
+    """
+    if not mime_type.startswith("image/"):
+        raise ValueError("An image MIME type is required")
+    async with open_cells(path) as (_, cells):
+        cell = cells[cell_index(cells, index, cell_id)]
+        outputs = cell.get("outputs", [])
+        if not 0 <= output_index < len(outputs):
+            raise ValueError(f"Output index out of range: {output_index}")
+        image = outputs[output_index].get("data", {}).get(mime_type)
+        if not isinstance(image, str) or not image:
+            raise ValueError(f"Output {output_index} has no saved {mime_type} image")
+
+    if mime_type == "image/svg+xml":
+        encoded = b64encode(image.encode("utf-8")).decode("ascii")
+    else:
+        encoded = "".join(image.split())
+        try:
+            if not b64decode(encoded, validate=True):
+                raise ValueError("Empty image data")
+        except ValueError as error:
+            raise ValueError(f"Output {output_index} has invalid base64 for {mime_type}") from error
+    return ToolResult(content=[ImageContent(type="image", mime_type=mime_type, data=encoded)])
 
 
 async def add_cell(

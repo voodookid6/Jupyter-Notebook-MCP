@@ -1,5 +1,6 @@
 import asyncio
 import json
+from base64 import b64decode
 from dataclasses import asdict
 from os import utime
 from threading import Event
@@ -7,7 +8,7 @@ from unittest.mock import Mock, call, patch
 
 
 from fastmcp import Client
-from mcp.types import TextContent
+from mcp.types import ImageContent, TextContent
 from nbformat import NotebookNode
 
 from jupyter_notebook_mcp import _cell_search
@@ -376,6 +377,70 @@ class NotebookFileToolTests(NotebookTestCase):
             [{"output_type": "stream", "name": "stdout", "text": "1\n"}],
         )
         self.assertEqual(default.content_hash, with_outputs.content_hash)
+        self.assertEqual(self.path.read_bytes(), before)
+
+    async def test_read_cell_image_requires_an_explicit_output_and_mime_type(self) -> None:
+        png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAACklEQVR4nGNgAAAAAgABSK+kcQAAAABJRU5ErkJggg=="
+        svg = '<svg xmlns="http://www.w3.org/2000/svg"><text>é</text></svg>'
+        notebook = json.loads(self.path.read_bytes())
+        notebook["cells"][0]["outputs"].extend([
+            {"output_type": "display_data", "data": {"text/html": "<b>markup</b>"}, "metadata": {}},
+            {
+                "output_type": "display_data",
+                "data": {"image/png": [png[:48] + "\n", png[48:]], "image/svg+xml": svg},
+                "metadata": {"image/png": {"width": 1}},
+            },
+            {
+                "output_type": "execute_result", "execution_count": 1,
+                "data": {"text/plain": "plot", "application/json": {"hidden": True}, "audio/wav": "AAAA"},
+                "metadata": {},
+            },
+        ])
+        notebook["cells"].append({
+            "cell_type": "markdown", "id": "with-attachment", "source": "![plot](attachment:plot.png)",
+            "metadata": {}, "attachments": {"plot.png": {"image/png": png}},
+        })
+        self.path.write_text(json.dumps(notebook), encoding="utf-8")
+        before = self.path.read_bytes()
+
+        async with Client(mcp) as client:
+            preview = await call_cell(
+                client, "read_cell", self.path, index=0, include_outputs=True, max_output_chars=10_000,
+            )
+            self.assertTrue(preview.outputs_truncated)
+            self.assertEqual(preview.output_indices, [0, 2, 3])
+            self.assertEqual(preview.cell["outputs"][1:], [
+                {"output_type": "display_data", "data": {}, "metadata": {},
+                 "images": [{"mime_type": "image/png"}, {"mime_type": "image/svg+xml"}]},
+                {"output_type": "execute_result", "data": {"text/plain": "plot"}, "metadata": {}, "execution_count": 1},
+            ])
+            batch = await client.call_tool("read_cells", {
+                "path": str(self.path), "indices": [0, 1], "include_outputs": True,
+            })
+            self.assertTrue(all(isinstance(item, TextContent) for item in batch.content))
+            assert batch.structured_content is not None
+            first, markdown = batch.structured_content["result"]
+            self.assertEqual(first, asdict(preview))
+            self.assertNotIn("attachments", markdown["cell"])
+
+            args = {"path": str(self.path), "cell_id": preview.cell_id, "output_index": 2}
+            for mime_type, expected in (("image/png", b64decode(png)), ("image/svg+xml", svg.encode("utf-8"))):
+                result = await client.call_tool("read_cell_image", {**args, "mime_type": mime_type})
+                self.assertIsNone(result.structured_content)
+                [image] = result.content
+                self.assertIsInstance(image, ImageContent)
+                assert isinstance(image, ImageContent)
+                self.assertEqual(image.mime_type, mime_type)
+                self.assertEqual(b64decode(image.data), expected)
+
+            for invalid in ({}, {"mime_type": "text/html"}, {"mime_type": "image/jpeg"},
+                            {"mime_type": "image/png", "output_index": -1},
+                            {"mime_type": "image/png", "output_index": 0}):
+                with self.subTest(invalid=invalid):
+                    result = await client.call_tool("read_cell_image", {**args, **invalid}, raise_on_error=False)
+                    self.assertTrue(result.is_error)
+                    self.assertTrue(all(isinstance(item, TextContent) for item in result.content))
+
         self.assertEqual(self.path.read_bytes(), before)
 
     async def test_read_cell_can_expand_the_output_preview(self) -> None:

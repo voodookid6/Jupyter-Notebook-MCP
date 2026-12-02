@@ -64,7 +64,7 @@ async def execute_cell(
         python_executable: Absolute path to the client's Python on the server.
 
     Returns:
-        The cell's index, ID, output preview, and execution flags. `output_indices`
+        The cell's index, ID, text, errors, image descriptors, and execution flags. `output_indices`
         gives the original zero-based notebook index of each previewed output. `fresh_kernel`
         marks kernel startup, `skipped` marks a cell that did not run, and
         `failed` marks a kernel-reported error. Use read_cell for saved cell data.
@@ -101,7 +101,7 @@ async def execute_cells(
         continue_on_error: Continue to later targets after a cell error. Defaults to false.
 
     Returns:
-        Cell indices, IDs, output previews, and execution flags in request order.
+        Cell indices, IDs, text, errors, image descriptors, and execution flags in request order.
         Each result's `output_indices` maps its preview to the original notebook outputs.
         If the batch started the kernel, only the first result has
         `fresh_kernel` set to true.

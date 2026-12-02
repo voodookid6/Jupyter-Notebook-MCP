@@ -260,6 +260,38 @@ def _clip_output_text(text: str, limit: int) -> str:
     return text[:low]
 
 
+def _previewable_output(output: dict[str, Any]) -> dict[str, Any] | None:
+    output_type = output["output_type"]
+    if output_type == "stream":
+        return {"output_type": output_type, "name": output["name"], "text": output["text"]}
+    if output_type == "error":
+        return {
+            "output_type": output_type, "ename": output["ename"],
+            "evalue": output["evalue"], "traceback": output["traceback"],
+        }
+    if output_type not in {"display_data", "execute_result"}:
+        return None
+
+    data = output["data"]
+    text = data.get("text/plain")
+    images = [
+        {"mime_type": mime} for mime, value in data.items()
+        if mime.startswith("image/") and isinstance(value, str) and value
+    ]
+    if not isinstance(text, str) and not images:
+        return None
+    preview: dict[str, Any] = {
+        "output_type": output_type,
+        "data": {"text/plain": text} if isinstance(text, str) else {},
+        "metadata": {},
+    }
+    if output_type == "execute_result":
+        preview["execution_count"] = output["execution_count"]
+    if images:
+        preview["images"] = images
+    return preview
+
+
 def _output_preview(output: dict[str, Any], limit: int) -> dict[str, Any] | None:
     output_type = output["output_type"]
     if output_type == "stream":
@@ -269,13 +301,10 @@ def _output_preview(output: dict[str, Any], limit: int) -> dict[str, Any] | None
         preview = {"output_type": output_type, "ename": output["ename"], "evalue": "", "traceback": []}
         fields, key, text = preview, "evalue", output["evalue"]
     else:
-        # Keep a plain-text fallback without cutting binary data or structured MIME payloads.
         text = output.get("data", {}).get("text/plain")
         if not isinstance(text, str):
             return None
-        preview = {"output_type": output_type, "data": {"text/plain": ""}, "metadata": {}}
-        if output_type == "execute_result":
-            preview["execution_count"] = output["execution_count"]
+        preview = {**output, "data": {"text/plain": ""}}
         fields, key = preview["data"], "text/plain"
 
     available = limit - len(_output_encoder.encode(preview))
@@ -369,7 +398,17 @@ def cell_output_preview(
     cell: NotebookNode, max_output_chars: int = DEFAULT_MAX_OUTPUT_CHARS
 ) -> tuple[list[dict[str, Any]], list[int], bool]:
     outputs = cast(list[dict[str, Any]], cell.get("outputs", []))
-    return _limit_outputs(outputs, max_output_chars)
+    candidates: list[dict[str, Any]] = []
+    original_indices: list[int] = []
+    filtered = False
+    for index, output in enumerate(outputs):
+        candidate = _previewable_output(output)
+        filtered |= candidate != output
+        if candidate is not None:
+            candidates.append(candidate)
+            original_indices.append(index)
+    previews, indices, truncated = _limit_outputs(candidates, max_output_chars)
+    return previews, [original_indices[index] for index in indices], filtered or truncated
 
 
 def read_cell_result(
@@ -382,6 +421,7 @@ def read_cell_result(
 ) -> ReadCellResult:
     version = cell_version(index, cell)
     data = cast(dict[str, Any], cell).copy()
+    data.pop("attachments", None)
     outputs_truncated = False
     output_indices: list[int] = []
     if "outputs" in data:

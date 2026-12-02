@@ -103,9 +103,11 @@ class NotebookExecutionTests(NotebookTestCase):
 
     async def test_execution_truncates_responses_and_saves_full_output(self) -> None:
         output_length = 2 * DEFAULT_MAX_OUTPUT_CHARS
+        svg = '<svg xmlns="http://www.w3.org/2000/svg"><text>plot</text></svg>'
         source = (
             "from IPython.display import display\n"
             f"display({{'text/html': 'y' * {output_length}}}, raw=True)\n"
+            f"display({{'text/plain': 'plot', 'image/svg+xml': {svg!r}}}, raw=True)\n"
             f"print('x' * {output_length})"
         )
         write_notebook(self.path, source=source)
@@ -118,21 +120,29 @@ class NotebookExecutionTests(NotebookTestCase):
                 "execute_cells", {**path, "targets": [{"index": 1, "content_hash": second.content_hash}]},
             )
             assert single.structured_content is not None and batch.structured_content is not None
+            for call_result in (single, batch):
+                self.assertTrue(all(isinstance(item, TextContent) for item in call_result.content))
             for result in (single.structured_content, *batch.structured_content["result"]):
                 self.assertTrue(result["outputs_truncated"])
-                self.assertEqual(result["output_indices"], [1])
-                [preview] = result["outputs"]
-                self.assertLessEqual(len(json.dumps([preview], separators=(",", ":"))), DEFAULT_MAX_OUTPUT_CHARS)
+                self.assertEqual(result["output_indices"], [1, 2])
+                outputs = result["outputs"]
+                self.assertLessEqual(len(json.dumps(outputs, separators=(",", ":"))), DEFAULT_MAX_OUTPUT_CHARS)
+                descriptor, preview = outputs
+                self.assertEqual(descriptor["data"], {"text/plain": "plot"})
+                self.assertEqual(descriptor["images"], [{"mime_type": "image/svg+xml"}])
                 self.assertTrue(preview["text"])
                 saved = await call_cell(
                     client, "read_cell", self.path, index=result["index"],
                     include_outputs=True, max_output_chars=5 * DEFAULT_MAX_OUTPUT_CHARS,
                 )
-                self.assertFalse(saved.outputs_truncated)
-                self.assertEqual(saved.output_indices, [0, 1])
+                self.assertTrue(saved.outputs_truncated)
+                self.assertEqual(saved.output_indices, [1, 2])
                 display, stream = saved.cell["outputs"]
-                self.assertEqual(display["data"]["text/html"], "y" * output_length)
+                self.assertEqual(display, descriptor)
                 self.assertEqual(stream["text"], "x" * output_length + "\n")
+                stored = json.loads(self.path.read_bytes())["cells"][result["index"]]["outputs"]
+                self.assertEqual("".join(stored[0]["data"]["text/html"]), "y" * output_length)
+                self.assertEqual("".join(stored[1]["data"]["image/svg+xml"]), svg)
 
     async def test_execution_prioritizes_the_last_display_over_all_earlier_displays(self) -> None:
         output_length = 2 * DEFAULT_MAX_OUTPUT_CHARS

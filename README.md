@@ -9,8 +9,9 @@ Cell tools take an existing `.ipynb` path on the server.
 | --- | --- |
 | `create_notebook` | Create an empty `.ipynb` in an existing directory and return its absolute path. The filename must be unused. |
 | `notebook_overview` | Return the total cell count and the first top-level heading from each Markdown cell in notebook order. Each heading includes its zero-based cell index, level, and title. The description contains the full source of cell 0 when it is Markdown. |
-| `read_cell` | Read a cell by `index` or `cell_id`. Set `include_outputs: true` to include stored outputs. |
-| `read_cells` | Read cells in request order by `indices` or `cell_ids`. Set `include_outputs: true` to include stored outputs. |
+| `read_cell` | Read a cell by `index` or `cell_id`. Set `include_outputs: true` to preview stored outputs. |
+| `read_cells` | Read cells in request order by `indices` or `cell_ids`. Set `include_outputs: true` to preview stored outputs. |
+| `read_cell_image` | Retrieve a single saved output as native MCP image content. Provide a cell selector, the original `output_index`, and the exact `mime_type` from its descriptor. |
 | `search_cells` | Find matches by line. Search is literal and case-insensitive by default. Set `regex: true` for Python regular expressions or `case_sensitive: true` to match case. Returns cell indices and IDs, matching lines, and their locations. Optionally restrict the search with `indices` or `cell_ids`. Set `search_outputs: true` to include saved textual outputs. Defaults to 20 matches and caps `limit` at 100. Searches hold the lock for the notebook being searched. The worker times out after five seconds. |
 | `add_cell` | Insert a code, Markdown, or raw cell before `index` or `cell_id`. Omit both to append. |
 | `edit_cell` | Replace the source of a cell selected by `index` or `cell_id`. Requires `content_hash`. Returns a `diff`. |
@@ -31,7 +32,14 @@ error gets first claim on the whole budget. `outputs_truncated` indicates that
 output was clipped or omitted from the response. `output_indices` gives the original
 zero-based notebook index of each preview entry, in preview order. This list is
 empty when the response includes no outputs. Use `read_cell` with `include_outputs: true` and a larger
-`max_output_chars` to inspect more of the saved output.
+`max_output_chars` to inspect more saved text.
+
+Read and execution previews include streams, plain text, errors, and image
+descriptors under each output's `images` field. A descriptor contains the
+`mime_type`. Pair the preview entry with its original index in `output_indices`,
+then call `read_cell_image` when you need the image itself. Use of
+`include_outputs` and larger preview budgets still returns descriptors. Read
+results omit Markdown attachment payloads.
 
 To continue a `search_cells` search, pass the returned `next_offset` as `offset`
 with the same query and filters. A null `next_offset` means there are no more

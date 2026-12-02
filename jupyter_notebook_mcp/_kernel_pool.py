@@ -22,6 +22,7 @@ from ._kernel_stderr import KernelStderr
 
 _logger = logging.getLogger(__name__)
 _PYTHON_SETTING = "JUPYTER_NOTEBOOK_MCP_PYTHON_EXECUTABLE"
+_MAX_KERNEL_START_RETRIES = 2
 _IDLE_SHUTDOWN_RETRY_SECONDS = 1.0
 _MAX_IDLE_SHUTDOWN_RETRY_SECONDS = 60.0
 
@@ -166,25 +167,40 @@ class KernelPool:
         configured = getenv(_PYTHON_SETTING)
         if requested is None and configured:
             requested = _python_path(configured)
-        manager, launcher = _make_manager(notebook, requested)
-        client = _NotebookClient(notebook, manager)
-        stderr = KernelStderr()
-        kernel = _Kernel(cast(_KernelManager, manager), client, launcher, stderr)
-        self._kernels[path] = kernel
-        try:
-            writer = await stderr.open()
+        retries = 0
+        while True:
+            manager, launcher = _make_manager(notebook, requested)
+            client = _NotebookClient(notebook, manager)
+            stderr = KernelStderr()
+            kernel = _Kernel(cast(_KernelManager, manager), client, launcher, stderr)
+            self._kernels[path] = kernel
             try:
-                await client.async_start_new_kernel(cwd=str(path.parent), stdout=DEVNULL, stderr=writer)
-            finally:
-                close(writer)
-            await client.async_start_new_kernel_client()
-        except BaseException as error:
-            await self._stop_after_failure(path)
-            diagnostic = stderr.diagnostic()
-            if isinstance(error, Exception) and diagnostic:
-                raise RuntimeError(f"{error}\nKernel startup stderr:\n{diagnostic}") from error
-            raise
-        return kernel, True
+                writer = await stderr.open()
+                try:
+                    await client.async_start_new_kernel(cwd=str(path.parent), stdout=DEVNULL, stderr=writer)
+                finally:
+                    close(writer)
+                await client.async_start_new_kernel_client()
+            except BaseException as error:
+                await self._stop_after_failure(path)
+                diagnostic = stderr.diagnostic()
+                if (
+                    isinstance(error, Exception)
+                    and "Address already in use" in diagnostic
+                    and retries < _MAX_KERNEL_START_RETRIES
+                ):
+                    retries += 1
+                    _logger.warning(
+                        "Kernel startup hit a TCP port collision for %s; retrying (%d/%d)",
+                        path,
+                        retries,
+                        _MAX_KERNEL_START_RETRIES,
+                    )
+                    continue
+                if isinstance(error, Exception) and diagnostic:
+                    raise RuntimeError(f"{error}\nKernel startup stderr:\n{diagnostic}") from error
+                raise
+            return kernel, True
 
     @asynccontextmanager
     async def use_kernel(

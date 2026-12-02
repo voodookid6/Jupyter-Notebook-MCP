@@ -1,4 +1,5 @@
 import asyncio
+import os
 from pathlib import Path
 from unittest import IsolatedAsyncioTestCase
 from unittest.mock import AsyncMock, Mock, patch
@@ -22,7 +23,7 @@ class KernelCleanupTests(IsolatedAsyncioTestCase):
             async_start_new_kernel=AsyncMock(),
             async_start_new_kernel_client=AsyncMock(),
         )
-        self.enterContext(patch(
+        self.make_manager = self.enterContext(patch(
             "jupyter_notebook_mcp._kernel_pool._make_manager",
             return_value=(self.manager, Path("python")),
         ))
@@ -48,6 +49,51 @@ class KernelCleanupTests(IsolatedAsyncioTestCase):
                 self.assertEqual(self.client.async_start_new_kernel.await_count, 2)
             finally:
                 await pool.close()
+
+    async def test_kernel_start_retries_tcp_port_collisions(self) -> None:
+        managers = [
+            Mock(is_alive=AsyncMock(return_value=True), shutdown_kernel=AsyncMock()),
+            Mock(is_alive=AsyncMock(return_value=True), shutdown_kernel=AsyncMock()),
+        ]
+        clients = [
+            Mock(
+                kc=None,
+                async_start_new_kernel=AsyncMock(),
+                async_start_new_kernel_client=AsyncMock(side_effect=RuntimeError("kernel died")),
+            ),
+            Mock(
+                kc=None,
+                async_start_new_kernel=AsyncMock(),
+                async_start_new_kernel_client=AsyncMock(),
+            ),
+        ]
+        stderr = [
+            Mock(
+                open=AsyncMock(side_effect=lambda: os.open(os.devnull, os.O_WRONLY)),
+                diagnostic=Mock(return_value="zmq.error.ZMQError: Address already in use"),
+                close=AsyncMock(),
+            ),
+            Mock(
+                open=AsyncMock(side_effect=lambda: os.open(os.devnull, os.O_WRONLY)),
+                diagnostic=Mock(return_value=""),
+                close=AsyncMock(),
+            ),
+        ]
+        self.make_manager.side_effect = [(manager, Path("python")) for manager in managers]
+        with (
+            patch("jupyter_notebook_mcp._kernel_pool._NotebookClient", side_effect=clients),
+            patch("jupyter_notebook_mcp._kernel_pool.KernelStderr", side_effect=stderr),
+        ):
+            async with asyncio.TaskGroup() as tasks:
+                pool = KernelPool(tasks)
+                try:
+                    async with pool.use_kernel(self.path, self.notebook) as (_, fresh):
+                        self.assertTrue(fresh)
+                    self.assertEqual(self.make_manager.call_count, 2)
+                    managers[0].shutdown_kernel.assert_awaited_once_with(now=True)
+                    clients[1].async_start_new_kernel_client.assert_awaited_once()
+                finally:
+                    await pool.close()
 
     async def test_cancelled_stop_finishes_shutdown_and_close_joins_it(self) -> None:
         started = asyncio.Event()
@@ -132,6 +178,8 @@ class KernelCleanupTests(IsolatedAsyncioTestCase):
                                     await acquisition
 
                             await asyncio.wait_for(shut_down.wait(), timeout=5)
+                            while await asyncio.wait_for(pool.stop(self.path), timeout=5):
+                                pass
                             self.assertFalse(await pool.stop(self.path))
                         finally:
                             await pool.close()
@@ -165,6 +213,8 @@ class KernelCleanupTests(IsolatedAsyncioTestCase):
                             async with pool.use_kernel(self.path, self.notebook):
                                 pass
                             await asyncio.wait_for(shut_down.wait(), timeout=5)
+                            while await asyncio.wait_for(pool.stop(self.path), timeout=5):
+                                pass
                             self.assertFalse(await pool.stop(self.path))
                         finally:
                             self.manager.is_alive.side_effect = None

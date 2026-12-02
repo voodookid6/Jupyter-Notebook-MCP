@@ -13,6 +13,7 @@ dependencies = [
 
 [project.scripts]
 jupyter-notebook-mcp = "jupyter_notebook_mcp.server:main"
+jupyter-notebook-mcp-install = "jupyter_notebook_mcp.install:main"
 
 [dependency-groups]
 dev = [

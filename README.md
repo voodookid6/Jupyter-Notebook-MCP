@@ -1,5 +1,37 @@
 # Jupyter Notebook MCP
 
+## Install in an MCP client
+
+Install the package from the checkout with any tool that supports
+`pyproject.toml`. This example uses pipx with Python 3.11 or newer.
+
+```sh
+pipx install .
+jupyter-notebook-mcp-install cursor
+```
+
+| Client | Argument |
+| --- | --- |
+| Claude Code | `claude-code` |
+| Claude Desktop | `claude-desktop` |
+| Codex | `codex` |
+| Cursor | `cursor` |
+| Gemini CLI | `gemini-cli` |
+
+You can also install with `python -m pip install .` and run
+`python -m jupyter_notebook_mcp.install <client>` with that same Python.
+The installer registers `jupyter-notebook-mcp` over stdio using the installed
+Python environment. For Codex, Claude Code, or Gemini CLI, keep the client CLI
+on `PATH` while registering. For Cursor or Claude Desktop, use `--config PATH`
+to override the default user configuration file.
+
+For manual configuration, run `jupyter-notebook-mcp-install mcp-json` and
+merge the output into your client's settings. For Goose, use the printed
+`command` and `args` when adding a custom stdio extension.
+[Goose extension documentation](https://goose-docs.ai/docs/getting-started/using-extensions/)
+
+## Usage
+
 Run the FastMCP server over stdio with `uv run jupyter-notebook-mcp` from this directory.
 You can also run `uv run python -m jupyter_notebook_mcp`.
 For an MCP client launched elsewhere, use `uv --directory <project-path> run jupyter-notebook-mcp`.

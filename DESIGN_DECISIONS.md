@@ -52,7 +52,7 @@ An interrupt is a request sent to a kernel, not a guarantee that a particular co
 
 ### Per-cell execution timeout
 
-Each cell is an independent execution unit and receives its own timeout. An agent requesting a batch of cells can therefore anticipate the timeout allowance for each cell, rather than having later cells inherit whatever time remains from earlier ones. A timeout returns a tool error. Outputs collected before the timeout are saved to the notebook so the agent can read them back.
+Each cell is an independent execution unit and receives its own timeout. An agent requesting a batch of cells can therefore anticipate the timeout allowance for each cell, rather than having later cells inherit whatever time remains from earlier ones. The timeout error includes a bounded preview for immediate diagnosis. The notebook save preserves collected outputs for follow-up reads.
 
 ### Widget support
 

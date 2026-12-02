@@ -188,7 +188,11 @@ class NotebookExecutionTests(NotebookTestCase):
             self.assertEqual([output["data"]["text/plain"] for output in saved.cell["outputs"]], full_texts)
 
     async def test_execution_timeout_applies_to_each_cell(self) -> None:
-        write_notebook(self.path, source="from time import sleep\nprint('partial', flush=True)\nsleep(5)")
+        output_length = 2 * DEFAULT_MAX_OUTPUT_CHARS
+        write_notebook(
+            self.path, source=f"from time import sleep\nprint('partial ' + 'x' * {output_length}, flush=True)\nsleep(5)",
+        )
+        full_output = "partial " + "x" * output_length + "\n"
         path_arg = {"path": str(self.path)}
         async with Client(mcp) as client:
             slow = await call_cell(client, "read_cell", self.path, index=0)
@@ -207,8 +211,25 @@ class NotebookExecutionTests(NotebookTestCase):
                     assert isinstance(error, TextContent)
                     self.assertIn("timed out", error.text)
                     self.assertIn("sleep(5)", error.text)
+                    preview = json.loads(error.text.rsplit("\nPartial output preview:\n", 1)[1])
+                    self.assertEqual((preview["index"], preview["cell_id"]), (0, slow.cell_id))
+                    self.assertEqual(preview["output_count"], 1)
+                    self.assertEqual(preview["output_indices"], [0])
+                    self.assertTrue(preview["outputs_truncated"])
+                    self.assertFalse(preview["outputs_filtered"])
+                    self.assertLessEqual(
+                        len(json.dumps(preview["outputs"], separators=(",", ":"))), DEFAULT_MAX_OUTPUT_CHARS,
+                    )
+                    [output] = preview["outputs"]
+                    self.assertTrue(output["text"].startswith("partial "))
+                    self.assertTrue(full_output.startswith(output["text"]))
                     timed_out_cell = await call_cell(client, "read_cell", self.path, index=0, include_outputs=True)
-                    self.assertEqual(timed_out_cell.cell["outputs"][0]["text"], "partial\n")
+                    saved_output = await client.call_tool("read_cell_output", {
+                        **path_arg, "index": 0, "output_index": 0, "max_output_chars": 3 * DEFAULT_MAX_OUTPUT_CHARS,
+                    })
+                    assert saved_output.structured_content is not None
+                    self.assertEqual(saved_output.structured_content["output"]["text"], full_output)
+                    self.assertEqual(timed_out_cell.cell["outputs"], preview["outputs"])
                     if tool == "execute_cells":
                         saved = await call_cell(client, "read_cell", self.path, cell_id=quick.cell_id, include_outputs=True)
                         self.assertEqual(saved.cell["outputs"][0]["text"], "quick\n")
@@ -244,8 +265,12 @@ class NotebookExecutionTests(NotebookTestCase):
             [error] = result.content
             assert isinstance(error, TextContent)
             self.assertIn("Timeout waiting for IOPub output", error.text)
+            preview = json.loads(error.text.rsplit("\nPartial output preview:\n", 1)[1])
+            self.assertEqual((preview["index"], preview["cell_id"]), (0, first.cell_id))
+            self.assertFalse(preview["outputs_truncated"])
             partial = await call_cell(client, "read_cell", self.path, index=0, include_outputs=True)
-            self.assertEqual(partial.cell["outputs"][0]["text"], "partial\n")
+            self.assertEqual(preview["outputs"], [{"output_type": "stream", "name": "stdout", "text": "partial\n"}])
+            self.assertEqual(partial.cell["outputs"], preview["outputs"])
             untouched = await call_cell(client, "read_cell", self.path, cell_id=later.cell_id, include_outputs=True)
             self.assertEqual(untouched.cell["outputs"], [])
             self.assertIsNone(untouched.cell["execution_count"])

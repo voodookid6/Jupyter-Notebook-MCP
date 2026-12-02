@@ -1,11 +1,13 @@
 from collections.abc import AsyncIterator
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
+from json import dumps
 from pathlib import Path
 from typing import Any, cast
 
 from anyio.to_thread import run_sync
 from fastmcp import Context
-from nbclient.exceptions import CellExecutionError
+from fastmcp.exceptions import ToolError
+from nbclient.exceptions import CellExecutionError, CellTimeoutError
 
 from ._kernel_pool import KernelPool, KernelStatus
 from ._notebook_store import (
@@ -63,7 +65,7 @@ async def execute_cell(
     """Run one code cell on the notebook's kernel, save its outputs, and return a preview.
     Provide exactly one selector. `fresh_kernel` signals startup, `skipped` signals
     that the cell did not run, and `failed` signals a kernel-reported error.
-    A timeout stops the kernel.
+    A timeout stops the kernel and includes a bounded output preview in the tool error.
 
     Args:
         content_hash: Current source hash.
@@ -90,7 +92,8 @@ async def execute_cells(
 ) -> AsyncIterator[ExecutedCell]:
     """Run code cells in request order on one kernel. Validate all targets first and
     save once, including outputs collected before a failure. A timeout ends the
-    batch and stops the kernel. Only the first result can report `fresh_kernel`.
+    batch and stops the kernel. The error includes the timed-out cell's bounded
+    output preview. Only the first result can report `fresh_kernel`.
 
     Args:
         targets: Nonempty list of distinct code cells, each with one selector and its current source hash.
@@ -110,6 +113,11 @@ async def execute_cells(
                 try:
                     executed = await client.async_execute_cell(cell, index)
                     failed = False
+                except CellTimeoutError as error:
+                    preview = cell_output_preview(cell)
+                    details = {"index": index, "cell_id": cell["id"], **asdict(preview)}
+                    encoded = dumps(details, ensure_ascii=False, separators=(",", ":"))
+                    raise ToolError(f"{error}\nPartial output preview:\n{encoded}") from error
                 except CellExecutionError:
                     # NBClient has already collected the outputs on the input cell.
                     executed = cell

@@ -12,6 +12,7 @@ from sys import executable
 from time import monotonic
 from typing import Any, Protocol, cast
 
+from anyio import fail_after, run_process
 from fastmcp.server.lifespan import lifespan
 from jupyter_client.asynchronous.client import AsyncKernelClient
 from jupyter_client.kernelspec import KernelSpec, KernelSpecManager, NoSuchKernel
@@ -25,6 +26,15 @@ from ._kernel_stderr import KernelStderr
 
 _logger = logging.getLogger(__name__)
 _PYTHON_SETTING = "JUPYTER_NOTEBOOK_MCP_PYTHON_EXECUTABLE"
+_PYTHON_CHECK_TIMEOUT_SECONDS = 10
+# Like ipykernel_launcher, keep the notebook directory off the default import path during startup.
+_PYTHON_CHECK = """\
+import sys
+if sys.path and sys.path[0] == "":
+    sys.path.pop(0)
+import ipykernel_launcher
+from ipykernel import kernelapp
+"""
 _MAX_KERNEL_START_RETRIES = 2
 _IDLE_SHUTDOWN_RETRY_SECONDS = 1.0
 _MAX_IDLE_SHUTDOWN_RETRY_SECONDS = 60.0
@@ -64,6 +74,35 @@ def _python_path(value: str) -> Path:
         raise ValueError("python_executable must be an absolute path to a Python executable on the server")
     # A virtual environment's executable can be a symlink to its base Python.
     return path
+
+
+async def _check_python_kernel(python: Path, cwd: Path) -> None:
+    stderr = KernelStderr()
+    writer = await stderr.open()
+    try:
+        with fail_after(_PYTHON_CHECK_TIMEOUT_SECONDS):
+            result = await run_process(
+                [str(python), "-c", _PYTHON_CHECK],
+                cwd=cwd, stdin=DEVNULL, stdout=DEVNULL, stderr=writer, check=False,
+            )
+    except TimeoutError as error:
+        raise ValueError(
+            f"Checking ipykernel in {str(python)!r} timed out after {_PYTHON_CHECK_TIMEOUT_SECONDS} seconds."
+        ) from error
+    except OSError as error:
+        raise ValueError(f"Could not run Python executable {str(python)!r}: {error}") from error
+    finally:
+        close(writer)
+        await stderr.close()
+
+    if result.returncode:
+        message = (
+            f"Python executable {str(python)!r} could not import ipykernel_launcher and the ipykernel runtime "
+            f"(exit code {result.returncode}). Install or repair ipykernel in that Python environment."
+        )
+        if diagnostic := stderr.diagnostic():
+            message = f"{message}\n{diagnostic}"
+        raise ValueError(message)
 
 
 def _registered_manager(kernel_name: str) -> AsyncKernelManager:
@@ -259,10 +298,11 @@ class KernelPool:
         else:
             assert python_executable is not None
             selection = _python_path(python_executable)
-        if self._selections.get(path) != selection:
-            if (await self.status(path)).alive:
-                raise ValueError("Use stop_kernel before changing the selection for a live kernel")
-            self._selections[path] = selection
+        if self._selections.get(path) != selection and (await self.status(path)).alive:
+            raise ValueError("Use stop_kernel before changing the selection for a live kernel")
+        if isinstance(selection, Path):
+            await _check_python_kernel(selection, path.parent)
+        self._selections[path] = selection
         return selection
 
     async def _get_or_start(self, path: Path, notebook: NotebookNode) -> tuple[_Kernel, bool]:

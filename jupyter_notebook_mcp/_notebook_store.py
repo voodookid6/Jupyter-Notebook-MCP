@@ -213,7 +213,7 @@ async def open_notebook_for_execution(
 ) -> AsyncGenerator[tuple[Path, NotebookNode, dict[int, NotebookNode]], None]:
     """Validate an execution batch and save its results when execution ends."""
     async with _locked_notebook(path) as (notebook_path, notebook, original_mtime_ns):
-        selected = checked_cells(cast(list[NotebookNode], notebook["cells"]), targets)
+        selected = checked_cells(cast(list[NotebookNode], notebook["cells"]), targets, allow_duplicates=True)
         if any(cell["cell_type"] != "code" for cell in selected.values()):
             raise ValueError("Only code cells can be executed")
 
@@ -270,13 +270,15 @@ def checked_cell_index(
     return position
 
 
-def checked_cells(cells: Sequence[NotebookNode], targets: Sequence[CellTarget]) -> dict[int, NotebookNode]:
+def checked_cells(
+    cells: Sequence[NotebookNode], targets: Sequence[CellTarget], *, allow_duplicates: bool = False,
+) -> dict[int, NotebookNode]:
     if not targets:
         raise ValueError("Provide at least one cell target")
     selected: dict[int, NotebookNode] = {}
     for target in targets:
         position = checked_cell_index(cells, target.index, target.cell_id, target.content_hash)
-        if position in selected:
+        if not allow_duplicates and position in selected:
             raise ValueError(f"Cell selected more than once: {position}")
         selected[position] = cells[position]
     return selected
@@ -293,10 +295,19 @@ def _clip_output_text(text: str, limit: int) -> str:
     return text[:low]
 
 
-def cell_output_at(cell: NotebookNode, output_index: int) -> NotebookNode:
+def cell_output_at(cell: NotebookNode, index: int, output_index: int) -> NotebookNode:
     outputs = cast(list[NotebookNode], cell.get("outputs", []))
-    if not 0 <= output_index < len(outputs):
-        raise ValueError(f"Output index out of range: {output_index}")
+    count = len(outputs)
+    if not 0 <= output_index < count:
+        if not outputs:
+            raise ValueError(
+                f"Output index out of range: {output_index}. Cell at index {index} has no saved outputs."
+            )
+        raise ValueError(
+            f"Output index out of range: {output_index}. For cell at index {index}, "
+            f"the saved output count is {count}. Valid output indices satisfy 0 <= output_index < {count}. "
+            "Use read_cell with include_outputs=true to check the current output_indices."
+        )
     return outputs[output_index]
 
 
@@ -368,7 +379,7 @@ def cell_output_page(
     mime_type: str | None = None,
     output_hash: str | None = None,
 ) -> ReadCellOutput:
-    output = cell_output_at(cell, output_index)
+    output = cell_output_at(cell, index, output_index)
     data = output.get("data", {})
     text_mime_types = textual_output_mime_types(data)
     if mime_type is not None and mime_type not in text_mime_types:

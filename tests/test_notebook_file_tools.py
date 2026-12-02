@@ -435,6 +435,31 @@ class NotebookFileToolTests(NotebookTestCase):
 
         self.assertEqual(self.path.read_bytes(), before)
 
+    async def test_output_readers_report_available_saved_indices(self) -> None:
+        args = {"path": str(self.path), "cell_id": "existing", "output_index": 1}
+        async with Client(mcp) as client:
+            for tool, extra in (("read_cell_output", {}), ("read_cell_image", {"mime_type": "image/png"})):
+                with self.subTest(tool=tool):
+                    missing = await client.call_tool(tool, {**args, **extra}, raise_on_error=False)
+                    self.assertTrue(missing.is_error)
+                    [error] = missing.content
+                    assert isinstance(error, TextContent)
+                    self.assertIn("0 <= output_index < 1", error.text)
+
+            cell = await call_cell(client, "read_cell", self.path, cell_id="existing")
+            await client.call_tool("clear_output", {
+                "path": str(self.path), "cell_id": cell.cell_id, "content_hash": cell.content_hash,
+            })
+            for tool, extra in (("read_cell_output", {}), ("read_cell_image", {"mime_type": "image/png"})):
+                with self.subTest(tool=tool):
+                    missing = await client.call_tool(
+                        tool, {**args, **extra, "output_index": 0}, raise_on_error=False,
+                    )
+                    self.assertTrue(missing.is_error)
+                    [error] = missing.content
+                    assert isinstance(error, TextContent)
+                    self.assertIn("Cell at index 0 has no saved outputs", error.text)
+
     async def test_read_cell_output_rejects_continuation_after_output_changes(self) -> None:
         write_notebook(self.path, output="first output data\n")
         args = {"path": str(self.path), "cell_id": "existing", "output_index": 0, "length": 6}

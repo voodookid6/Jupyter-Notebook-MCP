@@ -25,7 +25,7 @@ class NotebookStdioTests(NotebookTestCase):
             assert instructions is not None
             for term in (
                 "notebook_overview", "search_cells", "read_cells", "content_hash", "edit_cell", "fresh_kernel",
-                "outputs_filtered", "text_mime_types", "kernel_reset", "set_kernel_spec",
+                "output_count", "output_indices", "outputs_filtered", "text_mime_types", "kernel_reset", "set_kernel_spec",
             ):
                 self.assertIn(term, instructions)
 
@@ -77,7 +77,7 @@ class NotebookStdioTests(NotebookTestCase):
             execution_schema = tools_by_name["execute_cells"].output_schema
             assert execution_schema is not None
             execution_result = execution_schema["properties"]["result"]
-            self.assertIn("One cell result per processed target", execution_result["description"])
+            self.assertIn("One result per processed cell, in first-occurrence order", execution_result["description"])
             self.assertIn("multiple entries in `outputs`", execution_result["description"])
             self.assertIn("all later targets are omitted", execution_result["description"])
             execution_fields = execution_result["items"]["properties"]

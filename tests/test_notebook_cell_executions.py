@@ -115,6 +115,38 @@ class NotebookExecutionTests(NotebookTestCase):
                     assert isinstance(error, TextContent)
                     self.assertIn(message, error.text)
 
+    async def test_kernel_selection_rejects_python_without_ipykernel(self) -> None:
+        environment = self.directory / "empty environment"
+        await asyncio.to_thread(EnvBuilder(with_pip=False).create, environment)
+        python = environment / ("Scripts/python.exe" if name == "nt" else "bin/python")
+        original = self.path.read_bytes()
+        with patch.dict(environ):
+            environ.pop("PYTHONPATH", None)
+            async with Client(mcp) as client:
+                path_arg = {"path": str(self.path)}
+                await client.call_tool("set_kernel_spec", {**path_arg, "python_executable": executable})
+                rejected = await client.call_tool(
+                    "set_kernel_spec", {**path_arg, "python_executable": str(python)}, raise_on_error=False,
+                )
+                self.assertTrue(rejected.is_error)
+                [error] = rejected.content
+                assert isinstance(error, TextContent)
+                self.assertIn("Install or repair ipykernel", error.text)
+                self.assertIn("No module named 'ipykernel_launcher'", error.text)
+                self.assertEqual(self.path.read_bytes(), original)
+                self.assertEqual(
+                    (await client.call_tool("kernel_status", path_arg)).structured_content,
+                    {"alive": False, "busy": None},
+                )
+
+                cell = await call_cell(client, "read_cell", self.path, index=0)
+                environ.pop("JUPYTER_NOTEBOOK_MCP_PYTHON_EXECUTABLE", None)
+                executed = await client.call_tool("execute_cell", {
+                    **path_arg, "index": 0, "content_hash": cell.content_hash,
+                })
+                assert executed.structured_content is not None
+                self.assertEqual(executed.structured_content["outputs"][0]["text"], "1\n")
+
     async def test_execute_checks_hash_and_reuses_kernel_until_stopped(self) -> None:
         write_notebook(self.path, source="value = 42")
         async with Client(mcp) as client:
@@ -750,11 +782,12 @@ class NotebookExecutionTests(NotebookTestCase):
             )
             path_arg = {"path": str(self.path)}
             setup_target = {"cell_id": setup.cell_id, "content_hash": setup.content_hash}
+            repeated_setup = {"index": setup.index, "content_hash": setup.content_hash}
             reader_target = {"index": 0, "content_hash": reader.content_hash}
             failing_target = {"index": failing.index, "content_hash": failing.content_hash}
             before = self.path.read_bytes()
             rejected = await client.call_tool(
-                "execute_cells", {**path_arg, "targets": [setup_target, {**reader_target, "content_hash": "stale"}]},
+                "execute_cells", {**path_arg, "targets": [setup_target, {**repeated_setup, "content_hash": "stale"}]},
                 raise_on_error=False,
             )
             self.assertTrue(rejected.is_error)
@@ -764,7 +797,10 @@ class NotebookExecutionTests(NotebookTestCase):
 
             executed = await client.call_tool(
                 "execute_cells",
-                {**path_arg, "targets": [setup_target, failing_target, reader_target], "continue_on_error": True},
+                {
+                    **path_arg, "targets": [setup_target, failing_target, repeated_setup, reader_target],
+                    "continue_on_error": True,
+                },
             )
             assert executed.structured_content is not None
             first, second, third = executed.structured_content["result"]

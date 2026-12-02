@@ -44,23 +44,27 @@ when editing, moving, removing, clearing outputs, or executing a cell. If the
 hash is stale, reread the cell before retrying. edit_cell replaces the full source.
 
 Use set_kernel_spec once per notebook path to choose a Python executable or
-registered kernelspec if needed. The selection applies to future execution
-without starting a kernel. Use execute_cell for one code cell or execute_cells
-to run a batch in order. A kernel starts on demand and is reused for that notebook,
-so variables and imports persist while it is alive. fresh_kernel signals a new
-session, so rerun prerequisite cells if needed. Execution timeouts attempt to
+registered kernelspec if needed. An explicit Python executable must pass an
+ipykernel import check. Use execute_cell for one code cell or execute_cells to
+run each selected cell once in first-occurrence order. A kernel starts on
+demand and is reused for that notebook, so variables and imports persist while
+it is alive. fresh_kernel signals a new session, so rerun prerequisite cells
+if needed. Execution timeouts attempt to
 interrupt the kernel and return a tool error with structured details and a
 partial output preview. If kernel_reset is true, the kernel was stopped and its
 variables and imports were lost. Use kernel_status to inspect an existing kernel,
 interrupt_kernel to interrupt running code, or stop_kernel to wait for execution
 to finish and discard the kernel and its state.
 
-Execution saves outputs and returns bounded previews. Use output_indices to
-select a saved output and read_cell_output to page through its text. If
-outputs_filtered is true or an output index is missing from the preview,
-read_cell_output can inspect that saved output and list its text_mime_types.
+Execution saves outputs and returns bounded previews. An output_count of zero
+means there is nothing to retrieve. Use the original zero-based indices in
+output_indices to fetch previewed outputs. A saved output omitted from the
+preview can still be fetched if its index is below output_count.
+If outputs_filtered is true, the preview may omit some representations.
+Use read_cell_output to page through saved text and list its text_mime_types.
 For search matches with a mime_type, pass it to read_cell_output along with
-output_index. Use read_cell_image only when you explicitly need the image itself."""
+output_index. When you need an image itself, give read_cell_image the descriptor's
+MIME type and its output's original index."""
 
 
 class _ExecutionTimeoutMiddleware(Middleware):
@@ -112,7 +116,7 @@ mcp.tool(execute_cells, annotations=_EXECUTE, output_schema={
             "type": "array",
             "items": executed_cell_schema,
             "description": (
-                "One cell result per processed target, in request order. "
+                "One result per processed cell, in first-occurrence order. "
                 "Each cell result can contain multiple entries in `outputs`. "
                 "If execution stops on a cell error, all later targets are omitted."
             ),

@@ -78,7 +78,7 @@ async def set_kernel_spec(
     """Select the kernel for future executions. Provide exactly one option. Stop a live kernel before changing its selection.
 
     Args:
-        python_executable: Absolute path to a Python interpreter on the server that can import ipykernel_launcher, provided by ipykernel.
+        python_executable: Absolute path to a Python interpreter on the server. The server checks that it can import ipykernel_launcher and the ipykernel runtime.
         kernel_name: Name of a Jupyter kernelspec registered on the server.
     """
     pool = cast(KernelPool, ctx.lifespan_context["kernels"])
@@ -119,10 +119,10 @@ async def execute_cells(
     timeout: int = _DEFAULT_TIMEOUT_SECONDS,
     continue_on_error: bool = False,
 ) -> AsyncIterator[ExecutedCell]:
-    """Validate all targets, run them in order on one kernel, and save outputs once. A timeout ends the batch.
+    """Validate all targets, run each cell once in first-occurrence order, and save outputs once. A timeout ends the batch.
 
     Args:
-        targets: Nonempty list of distinct code cells, each with one selector and its current source hash.
+        targets: Nonempty list of code cell targets, each with one selector and its current source hash.
         timeout: Maximum time in seconds per cell to wait for the execution reply.
         continue_on_error: Run later cells after a kernel-reported cell error.
     """

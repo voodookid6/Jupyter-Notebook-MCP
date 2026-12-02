@@ -181,7 +181,7 @@ async def read_cell_output(
     Continue with `next_offset` as `offset` and the previous `output_hash`.
 
     Args:
-        output_index: Original zero-based output position.
+        output_index: Original zero-based index in the cell's saved outputs. Check output_count before requesting an index.
         index: Zero-based cell position.
         cell_id: Cell ID.
         mime_type: Exact representation from text_mime_types. Omit for the default preview.
@@ -214,7 +214,7 @@ async def read_cell_image(
     """Retrieve one native MCP image only when needed. Provide exactly one cell selector.
 
     Args:
-        output_index: Original zero-based output position.
+        output_index: Original zero-based index from output_indices for a saved image descriptor.
         mime_type: Exact MIME type from the image descriptor.
         index: Zero-based cell position.
         cell_id: Cell ID.
@@ -222,8 +222,8 @@ async def read_cell_image(
     if not mime_type.startswith("image/"):
         raise ValueError("An image MIME type is required")
     async with open_cells(path) as (_, cells):
-        cell = cells[cell_index(cells, index, cell_id)]
-        image = cell_output_at(cell, output_index).get("data", {}).get(mime_type)
+        position = cell_index(cells, index, cell_id)
+        image = cell_output_at(cells[position], position, output_index).get("data", {}).get(mime_type)
         if not isinstance(image, str) or not image:
             raise ValueError(f"Output {output_index} has no saved {mime_type} image")
 

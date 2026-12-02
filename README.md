@@ -55,7 +55,7 @@ Cell tools take an existing `.ipynb` path on the server.
 | `remove_cells` | Delete a batch in one save. Each item in `targets` needs an `index` or `cell_id` and a matching `content_hash`. A failed check cancels the batch. |
 | `set_kernel_spec` | Select a kernel for a notebook path using either `python_executable` or `kernel_name`. The kernel starts on demand during execution. |
 | `execute_cell` | Execute a code cell by `index` or `cell_id`. Requires `content_hash` and accepts `timeout` in seconds. Returns an output preview and execution status. |
-| `execute_cells` | Execute a batch in request order on one kernel. Each item in `targets` needs an `index` or `cell_id` and a matching `content_hash`. One `timeout` applies to each cell. Saves the notebook once when execution ends and returns a result for each processed cell. Stops when the kernel reports a cell error unless `continue_on_error` is true. |
+| `execute_cells` | Execute each selected cell once, in first-occurrence order, on one kernel. Each item in `targets` needs an `index` or `cell_id` and a matching `content_hash`. One `timeout` applies to each cell. Saves the notebook once when execution ends and returns a result for each processed cell. Stops when the kernel reports a cell error unless `continue_on_error` is true. |
 | `kernel_status` | Check whether the notebook's managed kernel is alive and whether the server is executing cells on it. |
 | `stop_kernel` | Wait for ongoing execution to finish, then stop the kernel and discard its state. Use `interrupt_kernel` to interrupt running code. |
 | `interrupt_kernel` | Interrupt the running cell and wait up to five seconds for it to report `KeyboardInterrupt` and reach idle. |
@@ -67,6 +67,7 @@ error gets first claim on the whole budget. `outputs_truncated` indicates budget
 clipping or omission. `outputs_filtered` indicates deliberate filtering, such as
 replacing image payloads with descriptors or omitting alternate MIME representations.
 `output_count` gives the total number of saved outputs, even when previews are disabled.
+When it is zero, there are no outputs to retrieve.
 `output_indices` maps each returned preview entry to its original zero-based index.
 Use `read_cell` with `include_outputs: true` and a larger
 `max_output_chars` to inspect more saved text. Use `read_cell_output` to page
@@ -133,9 +134,9 @@ The notebook saves the collected outputs, including outputs from earlier cells.
 appears on the first result only. `skipped` is true for blank code cells and code cells
 tagged `skip-execution`. Their output preview comes from the saved notebook.
 
-Clients that request MCP progress receive one update after each processed target
+Clients that request MCP progress receive one update after each processed cell
 in `execute_cells`. Updates report the cell's index and whether it completed,
-failed, or was skipped. The total is the number of requested targets, so a batch
+failed, or was skipped. The total is the number of distinct cells, so a batch
 that ends early may report fewer updates.
 
 Call `set_kernel_spec` once per notebook path to select the kernel for future
@@ -148,6 +149,8 @@ An interpreter supplied via `python_executable` or
 `JUPYTER_NOTEBOOK_MCP_PYTHON_EXECUTABLE` must be able to import
 `ipykernel_launcher`, which the `ipykernel` package provides. The server
 starts the kernel by running that interpreter with `-m ipykernel_launcher`.
+`set_kernel_spec` checks imports for `python_executable` before recording the
+selection. If the check fails, it reports the interpreter's diagnostic.
 
 Without an explicit selection, execution uses
 `JUPYTER_NOTEBOOK_MCP_PYTHON_EXECUTABLE` when set. Otherwise it uses the

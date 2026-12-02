@@ -3,8 +3,11 @@ import logging
 import re
 import subprocess
 from asyncio import create_subprocess_exec
+from bisect import bisect_left
+from collections import OrderedDict
 from collections.abc import Iterator, Sequence
 from dataclasses import asdict, dataclass
+from itertools import islice
 from json import JSONDecodeError, dumps, load, loads
 from pathlib import Path
 from sys import executable, stdin, stdout
@@ -21,6 +24,7 @@ _MAX_SEARCH_MATCHES = 100
 _MAX_SEARCH_LINE_LENGTH = 500
 _SEARCH_TIMEOUT_SECONDS = 5
 _MAX_WORKER_DIAGNOSTIC_BYTES = 2000
+_MAX_SEARCH_CHECKPOINTS = 128
 
 
 @dataclass(frozen=True)
@@ -37,6 +41,20 @@ class CellSearchMatch:
 class CellSearchResult:
     matches: list[CellSearchMatch]
     truncated: bool
+    next_offset: int | None = None
+
+
+_NotebookRevision = tuple[int, int, int, int, int]
+_search_checkpoints: OrderedDict[tuple[str, int], tuple[_NotebookRevision, CellSearchMatch]] = OrderedDict()
+
+
+def _notebook_revision(path: Path) -> _NotebookRevision | None:
+    try:
+        stat = path.stat()
+    except OSError:
+        # Let the worker report notebook access errors through the usual path.
+        return None
+    return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
 
 
 async def search_cells(
@@ -47,6 +65,7 @@ async def search_cells(
     cell_ids: list[str] | None = None,
     search_outputs: bool = False,
     limit: int = 20,
+    offset: int = 0,
     regex: bool = False,
     case_sensitive: bool = False,
 ) -> CellSearchResult:
@@ -68,34 +87,64 @@ async def search_cells(
         cell_ids: IDs of the cells to search.
         search_outputs: Also search saved stream, error, text, and JSON output. Defaults to false.
         limit: Maximum matching lines to return, from 1 to 100. Defaults to 20.
+        offset: A cached `next_offset` from this search, or 0 to start over.
         regex: Interpret the query as a regular expression. Defaults to false.
         case_sensitive: Match letter case. Defaults to false.
 
     Returns:
-        Matches with cell indices and IDs. `truncated` indicates additional matching lines.
+        Matches with cell indices and IDs. When `truncated` is true, pass
+        `next_offset` as `offset` with the same query and filters to get the next
+        page. `next_offset` is null on the last page. If the saved notebook
+        changed or the continuation is missing from the cache, restart at offset 0.
     """
     if not query:
         raise ValueError("Search query must not be empty")
     if not 1 <= limit <= _MAX_SEARCH_MATCHES:
         raise ValueError(f"Search limit must be between 1 and {_MAX_SEARCH_MATCHES}")
+    if offset < 0:
+        raise ValueError("Search offset must be non-negative")
 
     if indices is not None and cell_ids is not None:
         raise ValueError("Provide either indices or cell_ids")
 
     notebook_path = await run_sync(Path(path).resolve)
-    request = dumps({
+    search = {
         "path": str(notebook_path), "query": query, "indices": indices, "cell_ids": cell_ids,
-        "search_outputs": search_outputs, "limit": limit, "regex": regex,
-        "case_sensitive": case_sensitive,
-    }).encode("utf-8")
+        "search_outputs": search_outputs, "regex": regex, "case_sensitive": case_sensitive,
+    }
+    search_key = dumps(search)
+    checkpoint_key = (search_key, offset)
     async with notebook_lock(notebook_path):
-        response = await _run_search(request)
+        revision = await run_sync(_notebook_revision, notebook_path)
+        resume = None
+        if offset:
+            checkpoint = _search_checkpoints.get(checkpoint_key)
+            if checkpoint is None or checkpoint[0] != revision:
+                raise ValueError("Search continuation is unavailable. Restart the search with offset 0.")
+            _search_checkpoints.move_to_end(checkpoint_key)
+            resume = asdict(checkpoint[1])
+
+        request = {**search, "limit": limit, "offset": offset, "resume": resume}
+        response = await _run_search(dumps(request).encode("utf-8"))
+        next_match = response.get("next_match")
+        if resume is not None or next_match is not None:
+            # The lock serializes MCP calls in this process. Other editors can write during the search.
+            current_revision = await run_sync(_notebook_revision, notebook_path)
+            if revision is None or revision != current_revision:
+                raise ValueError("Notebook changed during search. Restart the search with offset 0.")
+        if next_match is not None and revision is not None:
+            next_key = (search_key, response["result"]["next_offset"])
+            _search_checkpoints[next_key] = (revision, CellSearchMatch(**next_match))
+            _search_checkpoints.move_to_end(next_key)
+            if len(_search_checkpoints) > _MAX_SEARCH_CHECKPOINTS:
+                _search_checkpoints.popitem(last=False)
     if "error" in response:
         raise ValueError(response["error"])
     result = response["result"]
     return CellSearchResult(
         matches=[CellSearchMatch(**match) for match in result["matches"]],
         truncated=result["truncated"],
+        next_offset=result["next_offset"],
     )
 
 
@@ -154,11 +203,15 @@ def _output_search_text(output: NotebookNode) -> str:
     return "\n".join(parts)
 
 
-def _cell_search_text(cell: NotebookNode, search_outputs: bool) -> Iterator[tuple[int | None, str]]:
-    yield None, cast(str, cell["source"])
+def _cell_search_text(
+    cell: NotebookNode, search_outputs: bool, start_output: int | None,
+) -> Iterator[tuple[int | None, str]]:
+    if start_output is None:
+        yield None, cast(str, cell["source"])
     if search_outputs:
-        for output_index, output in enumerate(cast(list[NotebookNode], cell.get("outputs", []))):
-            yield output_index, _output_search_text(output)
+        outputs = cast(list[NotebookNode], cell.get("outputs", []))
+        for output_index in range(start_output or 0, len(outputs)):
+            yield output_index, _output_search_text(outputs[output_index])
 
 
 async def _search_saved_notebook(
@@ -168,47 +221,59 @@ async def _search_saved_notebook(
     cell_ids: list[str] | None,
     search_outputs: bool,
     limit: int,
+    offset: int,
     regex: bool,
     case_sensitive: bool,
-) -> CellSearchResult:
+    resume: CellSearchMatch | None,
+) -> tuple[CellSearchResult, CellSearchMatch | None]:
     try:
         pattern = re.compile(query if regex else re.escape(query), 0 if case_sensitive else re.IGNORECASE)
     except re.error as error:
         raise ValueError(f"Invalid regular expression: {error}") from error
-    matches: list[CellSearchMatch] = []
+    matches = [resume] if resume is not None else []
     async with open_cells(path) as (_, cells):
         positions: Sequence[int] = range(len(cells))
         if indices is not None:
             positions = sorted({cell_index(cells, index, None) for index in indices})
         elif cell_ids is not None:
             positions = sorted({cell_index(cells, None, cell_id) for cell_id in cell_ids})
+        if resume is not None:
+            positions = positions[bisect_left(positions, resume.index):]
         for index in positions:
             cell = cells[index]
             cell_id = cast(str, cell["id"])
-            for output_index, text in _cell_search_text(cell, search_outputs):
-                for line_number, line in enumerate(text.splitlines(), start=1):
+            checkpoint = resume if resume is not None and index == resume.index else None
+            start_output = checkpoint.output_index if checkpoint is not None else None
+            for output_index, text in _cell_search_text(cell, search_outputs, start_output):
+                skipped_lines = checkpoint.line_number if checkpoint is not None and output_index == start_output else 0
+                lines = islice(text.splitlines(), skipped_lines, None)
+                for line_number, line in enumerate(lines, start=skipped_lines + 1):
                     hit = pattern.search(line)
                     if hit is None:
                         continue
-                    if len(matches) == limit:
-                        return CellSearchResult(matches, truncated=True)
                     line_truncated = len(line) > _MAX_SEARCH_LINE_LENGTH
                     if line_truncated:
                         context = max(0, (_MAX_SEARCH_LINE_LENGTH - len(hit[0])) // 2)
                         start = min(max(0, hit.start() - context), len(line) - _MAX_SEARCH_LINE_LENGTH)
                         line = line[start:start + _MAX_SEARCH_LINE_LENGTH]
-                    matches.append(CellSearchMatch(index, cell_id, line_number, line, output_index, line_truncated))
-    return CellSearchResult(matches, truncated=False)
+                    match = CellSearchMatch(index, cell_id, line_number, line, output_index, line_truncated)
+                    if len(matches) == limit:
+                        # The lookahead match is already known and starts the next page.
+                        return CellSearchResult(matches, truncated=True, next_offset=offset + len(matches)), match
+                    matches.append(match)
+    return CellSearchResult(matches, truncated=False), None
 
 
 def _worker_main() -> None:
     request = load(stdin.buffer)
+    if request["resume"] is not None:
+        request["resume"] = CellSearchMatch(**request["resume"])
     try:
-        result = asyncio.run(_search_saved_notebook(**request))
+        result, next_match = asyncio.run(_search_saved_notebook(**request))
     except (OSError, ValueError) as error:
         response = {"error": str(error)}
     else:
-        response = {"result": asdict(result)}
+        response = {"result": asdict(result), "next_match": asdict(next_match) if next_match is not None else None}
     stdout.buffer.write(dumps(response).encode("utf-8"))
 
 

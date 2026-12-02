@@ -33,6 +33,12 @@ zero-based notebook index of each preview entry, in preview order. This list is
 empty when the response includes no outputs. Use `read_cell` with `include_outputs: true` and a larger
 `max_output_chars` to inspect more of the saved output.
 
+To continue a `search_cells` search, pass the returned `next_offset` as `offset`
+with the same query and filters. A null `next_offset` means there are no more
+matches. Continuations reuse a cached match and resume scanning after it. If the
+notebook changed or the continuation is missing from the cache, the request
+returns an error. Start a new search with `offset: 0`.
+
 Indices are zero-based. Read results include the cell data, index, ID, type,
 22-character `content_hash`, and MCP resource URI. Use the returned URI to
 read the cell with `resources/read`.

@@ -3,7 +3,7 @@ import json
 from dataclasses import asdict
 from os import utime
 from threading import Event
-from unittest.mock import patch
+from unittest.mock import Mock, call, patch
 
 
 from fastmcp import Client
@@ -101,7 +101,9 @@ class NotebookFileToolTests(NotebookTestCase):
                 **source_match, "index": 1, "cell_id": markdown.cell_id, "line_number": 1, "line": "## a.b",
             }
             sources = await client.call_tool("search_cells", args)
-            self.assertEqual(sources.structured_content, {"matches": [source_match, heading_match], "truncated": False})
+            self.assertEqual(sources.structured_content, {
+                "matches": [source_match, heading_match], "truncated": False, "next_offset": None,
+            })
             both = await client.call_tool("search_cells", {**args, "search_outputs": True})
             self.assertEqual(both.structured_content, {
                 "matches": [
@@ -113,7 +115,28 @@ class NotebookFileToolTests(NotebookTestCase):
                     heading_match,
                 ],
                 "truncated": False,
+                "next_offset": None,
             })
+            assert both.structured_content is not None
+            expected = both.structured_content["matches"]
+            page_args = {**args, "search_outputs": True, "indices": [1, 0, 1]}
+            offset = 0
+            for limit, page_matches, next_offset in (
+                (2, expected[:2], 2),
+                (3, expected[2:5], 5),
+                (1, expected[5:], None),
+            ):
+                page = await client.call_tool("search_cells", {**page_args, "limit": limit, "offset": offset})
+                self.assertEqual(page.structured_content, {
+                    "matches": page_matches, "truncated": next_offset is not None, "next_offset": next_offset,
+                })
+                assert page.structured_content is not None
+                offset = page.structured_content["next_offset"]
+
+            past_end = await client.call_tool(
+                "search_cells", {**page_args, "offset": len(expected) + 1}, raise_on_error=False,
+            )
+            self.assertTrue(past_end.is_error)
             self.assertEqual(self.path.read_bytes(), before)
 
     async def test_search_cells_supports_regex_and_case_sensitivity(self) -> None:
@@ -122,7 +145,7 @@ class NotebookFileToolTests(NotebookTestCase):
             path = str(self.path)
             args = {"path": path, "query": r"^cat-[0-9]+$"}
             literal = await client.call_tool("search_cells", args)
-            self.assertEqual(literal.structured_content, {"matches": [], "truncated": False})
+            self.assertEqual(literal.structured_content, {"matches": [], "truncated": False, "next_offset": None})
 
             for options, expected_lines in (
                 ({"query": args["query"], "regex": True}, [1, 2]),
@@ -142,6 +165,87 @@ class NotebookFileToolTests(NotebookTestCase):
             [error] = invalid.content
             assert isinstance(error, TextContent)
             self.assertIn("Invalid regular expression", error.text)
+
+    async def test_search_pagination_reuses_checkpoint_until_notebook_changes(self) -> None:
+        write_notebook(self.path, source="needle first\nneedle second\nneedle third")
+        args = {"path": str(self.path), "query": "needle", "limit": 1}
+        run = self.enterContext(patch.object(_cell_search, "_run_search", wraps=_cell_search._run_search))
+        async with Client(mcp) as client:
+            uncached = await client.call_tool("search_cells", {**args, "offset": 1}, raise_on_error=False)
+            self.assertTrue(uncached.is_error)
+            [error] = uncached.content
+            assert isinstance(error, TextContent)
+            self.assertIn("Restart the search with offset 0", error.text)
+            run.assert_not_called()
+
+            first = await client.call_tool("search_cells", args)
+            assert first.structured_content is not None
+            continuation = {**args, "offset": first.structured_content["next_offset"]}
+            second = await client.call_tool("search_cells", continuation)
+            assert second.structured_content is not None
+            [match] = second.structured_content["matches"]
+            self.assertEqual(match["line"], "needle second")
+            self.assertEqual(json.loads(run.call_args.args[0])["resume"], match)
+
+            before = self.path.stat()
+            write_notebook(self.path, source="needle third\nneedle first\nneedle second")
+            utime(self.path, ns=(before.st_atime_ns, before.st_mtime_ns + 2_000_000_000))
+            self.assertEqual(self.path.stat().st_size, before.st_size)
+            stale = await client.call_tool("search_cells", continuation, raise_on_error=False)
+            self.assertTrue(stale.is_error)
+            [error] = stale.content
+            assert isinstance(error, TextContent)
+            self.assertIn("Restart the search with offset 0", error.text)
+            self.assertEqual(run.await_count, 2)
+
+            restarted = await client.call_tool("search_cells", {**args, "offset": 0})
+            assert restarted.structured_content is not None
+            [match] = restarted.structured_content["matches"]
+            self.assertEqual(match["line"], "needle third")
+            resumed = await client.call_tool(
+                "search_cells", {**args, "offset": restarted.structured_content["next_offset"]},
+            )
+            assert resumed.structured_content is not None
+            [match] = resumed.structured_content["matches"]
+            self.assertEqual(match["line"], "needle first")
+
+    async def test_search_pagination_rejects_an_external_write_during_search(self) -> None:
+        write_notebook(self.path, source="needle first\nneedle second\nneedle third")
+        args = {"path": str(self.path), "query": "needle", "limit": 1}
+        run_search = _cell_search._run_search
+
+        async def write_before_worker_reads(request: bytes) -> dict[str, object]:
+            write_notebook(self.path, source="needle new first\nneedle new second\nneedle new third")
+            return await run_search(request)
+
+        async with Client(mcp) as client:
+            first = await client.call_tool("search_cells", args)
+            assert first.structured_content is not None
+            with patch.object(_cell_search, "_run_search", side_effect=write_before_worker_reads):
+                continued = await client.call_tool(
+                    "search_cells", {**args, "offset": first.structured_content["next_offset"]},
+                    raise_on_error=False,
+                )
+
+        self.assertTrue(continued.is_error)
+        [error] = continued.content
+        assert isinstance(error, TextContent)
+        self.assertIn("Notebook changed during search", error.text)
+
+    async def test_search_worker_only_matches_lines_after_the_checkpoint(self) -> None:
+        write_notebook(self.path, source="needle first\nno hit\nneedle second\nalso no hit\nneedle third")
+        checkpoint = _cell_search.CellSearchMatch(0, "existing", 3, "needle second", None, False)
+        pattern = Mock(wraps=_cell_search.re.compile("needle"))
+        with patch.object(_cell_search, "re", Mock(compile=Mock(return_value=pattern))):
+            page, next_match = await _cell_search._search_saved_notebook(
+                str(self.path), "needle", indices=None, cell_ids=None, search_outputs=False,
+                limit=1, offset=1, regex=True, case_sensitive=True, resume=checkpoint,
+            )
+
+        self.assertEqual(pattern.search.call_args_list, [call("also no hit"), call("needle third")])
+        self.assertEqual(page.matches, [checkpoint])
+        self.assertEqual(page.next_offset, 2)
+        self.assertEqual(next_match, _cell_search.CellSearchMatch(0, "existing", 5, "needle third", None, False))
 
     async def test_slow_search_holds_its_notebook_lock_and_leaves_other_notebooks_responsive(self) -> None:
         write_notebook(self.path, source="a" * 28 + "!")
@@ -219,7 +323,7 @@ class NotebookFileToolTests(NotebookTestCase):
             self.assertFalse(by_index.structured_content["truncated"])
 
             empty = await client.call_tool("search_cells", {**args, "indices": []})
-            self.assertEqual(empty.structured_content, {"matches": [], "truncated": False})
+            self.assertEqual(empty.structured_content, {"matches": [], "truncated": False, "next_offset": None})
 
             for invalid in ({"indices": [0, 3]}, {"cell_ids": ["missing"]}, {"indices": [], "cell_ids": []}):
                 with self.subTest(invalid=invalid):
@@ -242,7 +346,7 @@ class NotebookFileToolTests(NotebookTestCase):
             assert exact.structured_content is not None
             self.assertEqual(len(exact.structured_content["matches"]), 2)
             self.assertFalse(exact.structured_content["truncated"])
-            for invalid in ({"query": ""}, {"limit": 0}, {"limit": 101}):
+            for invalid in ({"query": ""}, {"limit": 0}, {"limit": 101}, {"offset": -1}):
                 with self.subTest(invalid=invalid):
                     rejected = await client.call_tool("search_cells", {**args, **invalid}, raise_on_error=False)
                     self.assertTrue(rejected.is_error)

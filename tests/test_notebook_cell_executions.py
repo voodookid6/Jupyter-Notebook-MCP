@@ -80,18 +80,18 @@ class NotebookExecutionTests(NotebookTestCase):
                 spec.mkdir(parents=True)
                 (spec / "kernel.json").write_text(json.dumps({
                     **meta, "argv": [str(python), "-m", "ipykernel_launcher", "-f", "{connection_file}"],
-                    "env": {"TEST_KERNEL_SPEC": "registered"},
+                    "env": {"TEST_KERNEL_SPEC": "registered", "PYTHONPATH": get_path("purelib")},
                 }), encoding="utf-8")
                 notebook = json.loads(other.read_text(encoding="utf-8"))
                 notebook["metadata"]["kernelspec"] = {**meta, "name": "client-python"}
                 other.write_text(json.dumps(notebook), encoding="utf-8")
                 fallback = await client.call_tool("execute_cell", other_args)
                 assert fallback.structured_content is not None
-                selected = await client.call_tool("set_kernel_spec", {**path_arg, "kernel_name": "client-python"})
-                self.assertEqual(selected.structured_content, {"python_executable": None, "kernel_name": "client-python"})
-                status = await client.call_tool("kernel_status", path_arg)
-                self.assertEqual(status.structured_content, {"alive": False, "busy": None})
-                with patch.dict(environ, {"JUPYTER_NOTEBOOK_MCP_PYTHON_EXECUTABLE": executable}):
+                with patch.dict(environ, {"JUPYTER_NOTEBOOK_MCP_PYTHON_EXECUTABLE": executable, "PYTHONPATH": ""}):
+                    selected = await client.call_tool("set_kernel_spec", {**path_arg, "kernel_name": "client-python"})
+                    self.assertEqual(selected.structured_content, {"python_executable": None, "kernel_name": "client-python"})
+                    status = await client.call_tool("kernel_status", path_arg)
+                    self.assertEqual(status.structured_content, {"alive": False, "busy": None})
                     configured = await client.call_tool("execute_cell", args)
                 assert configured.structured_content is not None
                 lines = configured.structured_content["outputs"][0]["text"].splitlines()
@@ -119,23 +119,32 @@ class NotebookExecutionTests(NotebookTestCase):
         environment = self.directory / "empty environment"
         await asyncio.to_thread(EnvBuilder(with_pip=False).create, environment)
         python = environment / ("Scripts/python.exe" if name == "nt" else "bin/python")
+        jupyter_data = self.directory / "jupyter"
+        spec = jupyter_data / "kernels" / "python3"
+        spec.mkdir(parents=True)
+        (spec / "kernel.json").write_text(json.dumps({
+            "display_name": "Python 3", "language": "python",
+            "argv": [str(python), "-Xfrozen_modules=off", "-m", "ipykernel_launcher", "-f", "{connection_file}"],
+        }), encoding="utf-8")
         original = self.path.read_bytes()
-        with patch.dict(environ):
+        with patch.dict(environ, {"JUPYTER_PATH": str(jupyter_data)}):
             environ.pop("PYTHONPATH", None)
             async with Client(mcp) as client:
                 path_arg = {"path": str(self.path)}
                 await client.call_tool("set_kernel_spec", {**path_arg, "python_executable": executable})
-                rejected = await client.call_tool(
-                    "set_kernel_spec", {**path_arg, "python_executable": str(python)}, raise_on_error=False,
-                )
-                self.assertTrue(rejected.is_error)
-                [error] = rejected.content
-                assert isinstance(error, TextContent)
-                self.assertEqual(
-                    error.text,
-                    f'Python at "{python}" could not load ipykernel. '
-                    "Run that interpreter with `-m pip install ipykernel` or choose another kernel.",
-                )
+                for selector in ({"python_executable": str(python)}, {"kernel_name": "python3"}):
+                    with self.subTest(selector=selector):
+                        rejected = await client.call_tool(
+                            "set_kernel_spec", {**path_arg, **selector}, raise_on_error=False,
+                        )
+                        self.assertTrue(rejected.is_error)
+                        [error] = rejected.content
+                        assert isinstance(error, TextContent)
+                        self.assertEqual(
+                            error.text,
+                            f'Python at "{python}" could not load ipykernel. '
+                            "Run that interpreter with `-m pip install ipykernel` or choose another kernel.",
+                        )
                 self.assertEqual(self.path.read_bytes(), original)
                 self.assertEqual(
                     (await client.call_tool("kernel_status", path_arg)).structured_content,

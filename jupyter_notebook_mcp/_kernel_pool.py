@@ -17,6 +17,8 @@ from fastmcp.server.lifespan import lifespan
 from jupyter_client.asynchronous.client import AsyncKernelClient
 from jupyter_client.kernelspec import KernelSpec, KernelSpecManager, NoSuchKernel
 from jupyter_client.manager import AsyncKernelManager
+from jupyter_client.provisioning.factory import KernelProvisionerFactory
+from jupyter_client.provisioning.local_provisioner import LocalProvisioner
 from nbclient import NotebookClient
 from nbclient.exceptions import CellExecutionComplete, CellTimeoutError, DeadKernelError
 from nbformat import NotebookNode
@@ -76,14 +78,16 @@ def _python_path(value: str) -> Path:
     return path
 
 
-async def _check_python_kernel(python: Path, cwd: Path) -> None:
+async def _check_python_kernel(
+    python: Path | str, cwd: Path, *, options: list[str] | None = None, env: dict[str, str] | None = None,
+) -> None:
     stderr = KernelStderr()
     writer = await stderr.open()
     try:
         with fail_after(_PYTHON_CHECK_TIMEOUT_SECONDS):
             result = await run_process(
-                [str(python), "-c", _PYTHON_CHECK],
-                cwd=cwd, stdin=DEVNULL, stdout=DEVNULL, stderr=writer, check=False,
+                [str(python), *(options or ()), "-c", _PYTHON_CHECK],
+                cwd=cwd, env=env, stdin=DEVNULL, stdout=DEVNULL, stderr=writer, check=False,
             )
     except TimeoutError as error:
         raise ValueError(
@@ -115,6 +119,29 @@ def _registered_manager(kernel_name: str) -> AsyncKernelManager:
     if spec is None or not spec.argv:
         raise ValueError(f"Registered kernel has no launch command: {kernel_name!r}")
     return manager
+
+
+async def _check_registered_kernel(manager: AsyncKernelManager, cwd: Path) -> None:
+    spec = manager.kernel_spec
+    assert spec is not None
+    default_provisioner = KernelProvisionerFactory.instance().default_provisioner_name
+    provisioner = spec.metadata.get("kernel_provisioner", {}).get("provisioner_name", default_provisioner)
+    if provisioner != "local-provisioner":
+        return
+
+    python, *args = manager.format_kernel_cmd()
+    if "-m" not in args:
+        return
+    module_index = args.index("-m")
+    options = args[:module_index]
+    if args[module_index + 1:module_index + 2] != ["ipykernel_launcher"] or any(
+        not option.startswith("-") or option in {"--", "-c"} for option in options
+    ):
+        return
+
+    # Without a parent manager, the provisioner prepares the environment without a connection file.
+    launch = await LocalProvisioner(kernel_spec=spec).pre_launch()
+    await _check_python_kernel(python, cwd, options=options, env=launch["env"])
 
 
 def _make_manager(notebook: NotebookNode, selection: Path | str | None) -> AsyncKernelManager:
@@ -291,18 +318,21 @@ class KernelPool:
         """Record a selection while the caller holds the notebook lock."""
         if (python_executable is None) == (kernel_name is None):
             raise ValueError("Provide exactly one of python_executable or kernel_name")
+        manager = None
         if kernel_name is not None:
             if not kernel_name or kernel_name != kernel_name.strip():
                 raise ValueError("kernel_name must be a registered Jupyter kernel name")
-            _registered_manager(kernel_name)
+            manager = _registered_manager(kernel_name)
             selection: Path | str = kernel_name
         else:
             assert python_executable is not None
             selection = _python_path(python_executable)
         if self._selections.get(path) != selection and (await self.status(path)).alive:
             raise ValueError("Use stop_kernel before changing the selection for a live kernel")
-        if isinstance(selection, Path):
+        if manager is None:
             await _check_python_kernel(selection, path.parent)
+        else:
+            await _check_registered_kernel(manager, path.parent)
         self._selections[path] = selection
         return selection
 

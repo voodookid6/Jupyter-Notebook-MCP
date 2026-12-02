@@ -149,8 +149,9 @@ An interpreter supplied via `python_executable` or
 `JUPYTER_NOTEBOOK_MCP_PYTHON_EXECUTABLE` must be able to import
 `ipykernel_launcher`, which the `ipykernel` package provides. The server
 starts the kernel by running that interpreter with `-m ipykernel_launcher`.
-`set_kernel_spec` checks imports for `python_executable` before recording the
-selection. If the interpreter cannot load ipykernel, the tool returns a short
+`set_kernel_spec` checks imports before recording an explicit `python_executable`
+or a named local kernelspec that launches Python with `-m ipykernel_launcher`.
+If the interpreter cannot load ipykernel, the tool returns a short
 error with an installation hint. The server's debug logs include the last
 4,096 bytes of the interpreter's stderr.
 

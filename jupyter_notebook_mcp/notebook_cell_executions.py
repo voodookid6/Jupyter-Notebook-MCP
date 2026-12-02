@@ -79,7 +79,7 @@ async def set_kernel_spec(
 
     Args:
         python_executable: Absolute path to a Python interpreter on the server. The server checks that it can import ipykernel_launcher and the ipykernel runtime.
-        kernel_name: Name of a Jupyter kernelspec registered on the server.
+        kernel_name: Name of a Jupyter kernelspec registered on the server. The server checks ipykernel imports for local kernels that launch ipykernel_launcher directly.
     """
     pool = cast(KernelPool, ctx.lifespan_context["kernels"])
     async with open_notebook(path) as (notebook_path, _):

@@ -283,26 +283,32 @@ class NotebookExecutionTests(NotebookTestCase):
     async def test_execution_timeout_applies_to_each_cell(self) -> None:
         output_length = 2 * DEFAULT_MAX_OUTPUT_CHARS
         source_only = "source-only-" + "z" * (64 * DEFAULT_MAX_OUTPUT_CHARS)
+        # ipykernel can flush between print()'s separate writes for the text and newline.
         write_notebook(
             self.path,
             source=(
                 f"# {source_only}\n"
+                "from sys import stdout\n"
                 "from time import sleep\n"
-                f"print('partial ' + 'x' * {output_length}, flush=True)\n"
+                f"stdout.write('partial ' + 'x' * {output_length} + '\\n')\n"
+                "stdout.flush()\n"
                 "try:\n"
                 "    while True:\n"
                 "        pass\n"
                 "except KeyboardInterrupt:\n"
                 "    sleep(0.2)\n"
                 "    interrupts = globals().get('interrupts', 0) + 1\n"
-                "    print('interrupt cleanup complete', flush=True)"
+                "    stdout.write('interrupt cleanup complete\\n')\n"
+                "    stdout.flush()"
             ),
         )
         full_output = "partial " + "x" * output_length + "\n"
         path_arg = {"path": str(self.path)}
         async with Client(mcp) as client:
             slow = await call_cell(client, "read_cell", self.path, index=0)
-            quick = await call_tool_as(client, "add_cell", self.path, CellVersion, source="print(interrupts)")
+            quick = await call_tool_as(
+                client, "add_cell", self.path, CellVersion, source="stdout.write(f'{interrupts}\\n')\nstdout.flush()",
+            )
             slow_target = {"index": 0, "content_hash": slow.content_hash}
             quick_target = {"cell_id": quick.cell_id, "content_hash": quick.content_hash}
 

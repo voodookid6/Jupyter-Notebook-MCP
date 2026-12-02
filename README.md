@@ -58,7 +58,7 @@ Cell tools take an existing `.ipynb` path on the server.
 | `execute_cells` | Execute a batch in request order on one kernel. Each item in `targets` needs an `index` or `cell_id` and a matching `content_hash`. One `timeout` applies to each cell. Saves the notebook once when execution ends and returns a result for each processed cell. Stops when the kernel reports a cell error unless `continue_on_error` is true. |
 | `kernel_status` | Check whether the notebook's managed kernel is alive and whether the server is executing cells on it. |
 | `stop_kernel` | Wait for ongoing execution to finish, then stop the kernel and discard its state. Use `interrupt_kernel` to interrupt running code. |
-| `interrupt_kernel` | Interrupt the notebook's running kernel without stopping it. Returns whether a kernel was interrupted. |
+| `interrupt_kernel` | Interrupt the running cell and wait up to five seconds for it to report `KeyboardInterrupt` and reach idle. |
 
 Tools that return cell outputs preview up to 1,000 characters of compact output JSON
 per cell. The final successful output gets about three quarters of the budget

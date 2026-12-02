@@ -122,6 +122,30 @@ class _NotebookClient(NotebookClient):
             on_cell_executed=self._check_cell_completion,
         )
         self._cell_idle = False
+        self._interrupt_pending = False
+
+    async def interrupt_cell(self, manager: _KernelManager) -> bool:
+        reply = self.task_poll_for_reply
+        if self._interrupt_pending or self._cell_idle or reply is None or reply.done():
+            return False
+
+        self._interrupt_pending = True
+        try:
+            async with asyncio.timeout(_INTERRUPT_TIMEOUT_SECONDS):
+                if not await manager.is_alive() or reply.done() or self._cell_idle:
+                    return False
+                await manager.interrupt_kernel()
+                # A timeout in this tool must leave NBClient's reply task running.
+                await asyncio.wait((reply,))
+        except TimeoutError:
+            return False
+        finally:
+            self._interrupt_pending = False
+
+        if reply is not self.task_poll_for_reply or not self._cell_idle or reply.cancelled() or reply.exception():
+            return False
+        content = reply.result()["content"]
+        return content.get("status") == "error" and content.get("ename") == "KeyboardInterrupt"
 
     def _prepare_cell(self, *, cell_index: int, **_: object) -> None:
         self._cell_idle = False
@@ -344,19 +368,11 @@ class KernelPool:
         self._cancel_idle(kernel)
 
     async def interrupt(self, path: Path) -> bool:
-        """Interrupt the notebook's running kernel without stopping it.
-
-        Sends an interrupt through the kernel manager so nbclient records the
-        interruption as a cell error. Returns true if a kernel was interrupted,
-        false if none is running.
-        """
+        """Interrupt the running cell and wait for the kernel to confirm it stopped."""
         kernel = self._kernels.get(path)
-        if kernel is None or kernel.shutdown_task is not None:
+        if kernel is None or not kernel.busy or kernel.shutdown_task is not None:
             return False
-        if not await kernel.manager.is_alive() or kernel.shutdown_task is not None:
-            return False
-        await kernel.manager.interrupt_kernel()
-        return True
+        return await kernel.client.interrupt_cell(kernel.manager)
 
     async def close(self) -> None:
         task = asyncio.create_task(self._close_kernels())

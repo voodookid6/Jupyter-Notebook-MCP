@@ -884,6 +884,43 @@ class NotebookExecutionTests(NotebookTestCase):
             interrupted = await client.call_tool("interrupt_kernel", path_arg)
             self.assertEqual(interrupted.structured_content, {"interrupted": False})
 
+    async def test_interrupt_kernel_returns_false_when_cell_keeps_running(self) -> None:
+        started = self.directory / "interrupt-handler-ready"
+        finished = self.directory / "interrupt-handler-finish"
+        write_notebook(self.path, source=(
+            "from pathlib import Path\n"
+            "from time import sleep\n"
+            "try:\n"
+            f"    Path({str(started)!r}).touch()\n"
+            "    while True:\n"
+            "        pass\n"
+            "except KeyboardInterrupt:\n"
+            f"    while not Path({str(finished)!r}).exists():\n"
+            "        sleep(0.01)\n"
+            "    print('caught interrupt')"
+        ))
+        async with Client(mcp) as client:
+            cell = await call_cell(client, "read_cell", self.path, index=0)
+            async with asyncio.TaskGroup() as tasks:
+                execution = tasks.create_task(call_tool_as(
+                    client, "execute_cell", self.path, ExecutedCell,
+                    cell_id=cell.cell_id, content_hash=cell.content_hash, timeout=15,
+                ))
+                async with asyncio.timeout(10):
+                    while not started.is_file():
+                        self.assertFalse(execution.done())
+                        await asyncio.sleep(0.05)
+
+                try:
+                    interrupted = await client.call_tool("interrupt_kernel", {"path": str(self.path)})
+                    self.assertFalse(execution.done())
+                finally:
+                    finished.touch()
+                self.assertEqual(interrupted.structured_content, {"interrupted": False})
+                result = await execution
+                self.assertFalse(result.failed)
+                self.assertEqual(result.outputs[0]["text"], "caught interrupt\n")
+
     async def test_interrupt_kernel_interrupts_running_kernel(self) -> None:
         async with Client(mcp) as client:
             cell = await call_cell(
@@ -904,6 +941,11 @@ class NotebookExecutionTests(NotebookTestCase):
                 content_hash=edited.content_hash,
                 result_type=ExecutedCell
             )
+
+            with patch.object(AsyncKernelManager, "interrupt_kernel", new_callable=AsyncMock) as interrupt:
+                idle = await client.call_tool("interrupt_kernel", {"path": str(self.path)})
+                self.assertEqual(idle.structured_content, {"interrupted": False})
+                interrupt.assert_not_awaited()
 
             started = self.directory / "interrupt-cell-started"
             edited = await call_tool_as(

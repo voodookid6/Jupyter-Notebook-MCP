@@ -69,7 +69,7 @@ class StoppedKernel:
 
 @dataclass(frozen=True)
 class InterruptedKernel:
-    interrupted: bool = field(metadata={"description": "True if the interrupt request was sent to the kernel."})
+    interrupted: bool = field(metadata={"description": "True if the running cell reported KeyboardInterrupt and went idle after the request."})
 
 
 async def set_kernel_spec(
@@ -250,7 +250,9 @@ async def stop_kernel(ctx: Context, path: str) -> StoppedKernel:
 
 
 async def interrupt_kernel(ctx: Context, path: str) -> InterruptedKernel:
-    """Send an interrupt request to the notebook's kernel. `interrupted` reports delivery of the request."""
+    """Interrupt the running cell. Wait up to five seconds for it to report
+    KeyboardInterrupt and for the kernel to reach idle. Return false without confirmation.
+    """
     notebook_path = await run_sync(Path(path).resolve)
     validate_notebook_path(notebook_path)
     pool = cast(KernelPool, ctx.lifespan_context["kernels"])

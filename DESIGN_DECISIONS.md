@@ -48,7 +48,7 @@ The agent needs to know whether the execution it just performed used a fresh ker
 
 ### Interrupt semantics
 
-An interrupt is a request sent to a kernel, not a guarantee that a particular computation was stopped. The kernel may already be idle, may handle the interrupt itself, or may finish executing while the request is being delivered. The tool therefore reports successful delivery of the interrupt request rather than claiming certainty about its effect.
+The tool returns `interrupted: true` when the running cell reports `KeyboardInterrupt` and the kernel reaches idle within five seconds of the request. It returns `false` when there is no running cell or when confirmation is unavailable. A cell that catches the interrupt can keep running or exit without reporting `KeyboardInterrupt`.
 
 ### Per-cell execution timeout
 

@@ -22,10 +22,6 @@ The existing locking, validation and save checks are intended to make conflicts 
 
 When an agent chooses to execute or read multiple cells, it knows how many cells it is requesting and the output allowance for each one. The potential output size is therefore predictable from its own request. A per-cell budget also gives each cell a fair opportunity to communicate its result, independently of how much output other cells produce. A shared batch budget could make the information returned for one cell depend on unrelated cells in the same request.
 
-### Cell metadata and attachments
-
-Reading a cell is intended to provide a faithful representation of that cell, including metadata and attachments. These fields can carry meaningful notebook content, so silently excluding them would change what a cell read represents. Context savings are more valuable in operations such as execution and editing, where returning the entire cell is often redundant.
-
 ### Notebook navigation
 
 The overview and search tools provide complementary ways to discover notebook content: headings convey the author's structure, while search locates specific code or text. A short preview of each cell would not necessarily convey its purpose; imports, comments or setup statements can occupy the first few lines without describing what the cell actually does. Such previews would consume context without reliably improving the agent's understanding.

@@ -802,8 +802,17 @@ class NotebookExecutionTests(NotebookTestCase):
     async def test_execute_cells_stops_after_the_first_cell_error_by_default(self) -> None:
         write_notebook(self.path, source="print('ran')", output="old output\n")
         execute_cell = NotebookClient.async_execute_cell
+        updates: list[tuple[float, float | None, str | None]] = []
+        first_reported = asyncio.Event()
+
+        async def record_progress(progress: float, total: float | None, message: str | None) -> None:
+            updates.append((progress, total, message))
+            if progress == 1:
+                first_reported.set()
 
         async def append_late_output(client: NotebookClient, cell: NotebookNode, index: int) -> NotebookNode:
+            if index == 1:
+                await asyncio.wait_for(first_reported.wait(), timeout=5)
             try:
                 return await execute_cell(client, cell, index)
             finally:
@@ -826,9 +835,10 @@ class NotebookExecutionTests(NotebookTestCase):
                         {"cell_id": cell.cell_id, "content_hash": cell.content_hash}
                         for cell in (first, failing, later)
                     ],
-                })
+                }, progress_handler=record_progress)
             assert executed.structured_content is not None
             succeeded, failed = executed.structured_content["result"]
+            self.assertEqual(updates, [(1, 3, "Cell at index 0: completed"), (2, 3, "Cell at index 1: failed")])
             self.assertEqual([succeeded["cell_id"], failed["cell_id"]], [first.cell_id, failing.cell_id])
             self.assertEqual(succeeded["outputs"][0]["text"], "ran\n")
             self.assertEqual(failed["outputs"][0]["text"], "before error\n")

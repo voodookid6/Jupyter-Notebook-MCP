@@ -130,6 +130,11 @@ The notebook saves the collected outputs, including outputs from earlier cells.
 appears on the first result only. `skipped` is true for blank code cells and code cells
 tagged `skip-execution`. Their output preview comes from the saved notebook.
 
+Clients that request MCP progress receive one update after each processed target
+in `execute_cells`. Updates report the cell's index and whether it completed,
+failed, or was skipped. The total is the number of requested targets, so a batch
+that ends early may report fewer updates.
+
 Call `set_kernel_spec` once per notebook path to select the kernel for future
 executions. Pass either `python_executable`, an absolute path to Python with
 `ipykernel` on the MCP server, or `kernel_name`, the name of a registered

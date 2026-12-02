@@ -1,4 +1,5 @@
-from collections.abc import AsyncIterator
+from collections.abc import AsyncGenerator, AsyncIterator
+from contextlib import aclosing
 from dataclasses import asdict, dataclass, field
 from json import dumps
 from pathlib import Path
@@ -114,7 +115,7 @@ async def execute_cell(
         timeout: Maximum time in seconds to wait for the execution reply.
     """
     target = CellTarget(content_hash, index=index, cell_id=cell_id)
-    executed = [result async for result in execute_cells(ctx, path, [target], timeout=timeout)]
+    executed = [result async for result in _execute_cells(ctx, path, [target], timeout=timeout, report_progress=False)]
     return executed[0]
 
 
@@ -132,12 +133,29 @@ async def execute_cells(
     stops the kernel and reports the lost state. The error includes the timed-out
     cell's bounded output preview and whether the call started the kernel (`fresh_kernel`).
     Among returned cell results, only the first can set `fresh_kernel` to true.
+    Progress counts processed targets, including skipped cells and cell errors.
 
     Args:
         targets: Nonempty list of distinct code cells, each with one selector and its current source hash.
         timeout: Maximum time in seconds per cell to wait for the execution reply.
         continue_on_error: Run later cells after a kernel-reported cell error.
     """
+    async with aclosing(_execute_cells(
+        ctx, path, targets, timeout=timeout, continue_on_error=continue_on_error, report_progress=True,
+    )) as results:
+        async for result in results:
+            yield result
+
+
+async def _execute_cells(
+    ctx: Context,
+    path: str,
+    targets: list[CellTarget],
+    *,
+    timeout: int,
+    continue_on_error: bool = False,
+    report_progress: bool,
+) -> AsyncGenerator[ExecutedCell, None]:
     if timeout <= 0:
         raise ValueError("Cell timeout must be a positive number of seconds")
     async with open_notebook_for_execution(path, targets) as (notebook_path, notebook, selected):
@@ -161,6 +179,13 @@ async def execute_cells(
                 # NBClient replaces outputs only when the cell runs.
                 skipped = not failed and executed.get("outputs") is previous_outputs
                 preview = cell_output_preview(executed)
+                if report_progress:
+                    outcome = "completed"
+                    if failed:
+                        outcome = "failed"
+                    elif skipped:
+                        outcome = "skipped"
+                    await ctx.report_progress(offset + 1, total=len(selected), message=f"Cell at index {index}: {outcome}")
                 yield ExecutedCell(
                     index=index,
                     cell_id=cast(str, executed["id"]),

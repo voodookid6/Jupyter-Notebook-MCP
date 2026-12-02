@@ -23,6 +23,17 @@ from ._notebook_store import (
 _DEFAULT_TIMEOUT_SECONDS = 60
 
 
+class _TimeoutToolError(ToolError):
+    def __init__(self, message: str, preview: str) -> None:
+        super().__init__(message)
+        self._preview = preview
+
+    def __str__(self) -> str:
+        # Saving happens on context exit, after the timeout error is raised.
+        summary = "\n".join((super().__str__(), *getattr(self, "__notes__", ())))
+        return f"{summary}\nPartial output preview:\n{self._preview}"
+
+
 @dataclass(frozen=True)
 class ExecutedCell(CellReference):
     outputs: list[dict[str, Any]] = field(metadata={"description": "Bounded preview of text, errors, and image descriptors."})
@@ -161,7 +172,7 @@ async def execute_cells(
                 **asdict(cell_output_preview(cell)),
             }
             encoded = dumps(details, ensure_ascii=False, separators=(",", ":"))
-            raise ToolError(f"{error}\n{recovery}\nPartial output preview:\n{encoded}") from error
+            raise _TimeoutToolError(f"{error}\n{recovery}", encoded) from error
 
 
 async def kernel_status(ctx: Context, path: str) -> KernelStatus:

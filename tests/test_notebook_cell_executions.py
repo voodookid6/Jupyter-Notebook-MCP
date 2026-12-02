@@ -192,7 +192,7 @@ class NotebookExecutionTests(NotebookTestCase):
 
     async def test_execution_timeout_applies_to_each_cell(self) -> None:
         output_length = 2 * DEFAULT_MAX_OUTPUT_CHARS
-        source_only = "source-only-" + "z" * output_length
+        source_only = "source-only-" + "z" * (64 * DEFAULT_MAX_OUTPUT_CHARS)
         write_notebook(
             self.path,
             source=(
@@ -219,6 +219,7 @@ class NotebookExecutionTests(NotebookTestCase):
             for tool, args in (
                 ("execute_cell", slow_target),
                 ("execute_cells", {"targets": [quick_target, slow_target]}),
+                ("execute_cell", slow_target),
             ):
                 with self.subTest(tool=tool):
                     timed_out = await client.call_tool(tool, {**path_arg, **args, "timeout": 1}, raise_on_error=False)
@@ -228,6 +229,7 @@ class NotebookExecutionTests(NotebookTestCase):
                     self.assertIn("Cell execution timed out after 1 s.", error.text)
                     self.assertNotIn("source-only-", error.text)
                     self.assertNotIn("while True", error.text)
+                    self.assertLessEqual(len(error.text), DEFAULT_MAX_OUTPUT_CHARS + 512)
                     preview = json.loads(error.text.rsplit("\nPartial output preview:\n", 1)[1])
                     self.assertEqual((preview["index"], preview["cell_id"]), (0, slow.cell_id))
                     self.assertIs(preview["kernel_reset"], False)
@@ -256,7 +258,35 @@ class NotebookExecutionTests(NotebookTestCase):
             recovered = await client.call_tool("execute_cell", {**path_arg, **quick_target})
             assert recovered.structured_content is not None
             self.assertIs(recovered.structured_content["fresh_kernel"], False)
-            self.assertEqual(recovered.structured_content["outputs"][0]["text"], "2\n")
+            self.assertEqual(recovered.structured_content["outputs"][0]["text"], "3\n")
+
+    async def test_timeout_reports_notebook_save_failure_with_the_partial_preview(self) -> None:
+        write_notebook(self.path, source=(
+            "print('partial output', flush=True)\n"
+            "try:\n"
+            "    while True:\n"
+            "        pass\n"
+            "except KeyboardInterrupt:\n"
+            "    pass"
+        ))
+        before = self.path.read_bytes()
+        async with Client(mcp) as client:
+            cell = await call_cell(client, "read_cell", self.path, index=0)
+            with patch("jupyter_notebook_mcp._notebook_store._save_notebook", side_effect=OSError("disk is full")):
+                result = await client.call_tool("execute_cell", {
+                    "path": str(self.path), "cell_id": cell.cell_id, "content_hash": cell.content_hash, "timeout": 1,
+                }, raise_on_error=False)
+
+            self.assertTrue(result.is_error)
+            [error] = result.content
+            assert isinstance(error, TextContent)
+            self.assertIn("Cell execution timed out after 1 s.", error.text)
+            self.assertIn("Could not save notebook: disk is full", error.text)
+            preview = json.loads(error.text.rsplit("\nPartial output preview:\n", 1)[1])
+            self.assertEqual(preview["cell_id"], cell.cell_id)
+            self.assertIs(preview["kernel_reset"], False)
+            self.assertEqual(preview["outputs"], [{"output_type": "stream", "name": "stdout", "text": "partial output\n"}])
+            self.assertEqual(self.path.read_bytes(), before)
 
     async def test_only_the_kernel_that_stays_busy_after_an_interrupt_is_reset(self) -> None:
         caught = self.directory / "interrupt-caught"

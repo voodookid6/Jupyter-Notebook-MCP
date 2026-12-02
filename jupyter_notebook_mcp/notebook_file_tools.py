@@ -121,8 +121,9 @@ async def read_cell(
 ) -> ReadCellResult:
     """Read a cell's full source and `content_hash`. Provide exactly one selector.
 
-    Preview entries map to the original `output_indices`. `outputs_truncated`
-    signals clipping or omissions.
+    `output_count` includes all saved outputs. Preview entries map to the
+    original `output_indices`. `outputs_truncated` describes budget clipping,
+    and `outputs_filtered` describes deliberate omissions from the preview.
 
     Args:
         index: Zero-based cell position.
@@ -173,6 +174,7 @@ async def read_cell_output(
     index: int | None = None,
     cell_id: str | None = None,
     *,
+    mime_type: str | None = None,
     offset: int = 0,
     length: int | None = None,
     max_output_chars: int = DEFAULT_MAX_OUTPUT_CHARS,
@@ -181,12 +183,14 @@ async def read_cell_output(
 
     Pass `next_offset` as `offset` to continue. Error pages contain the name,
     message, and traceback in order. Images yield MIME descriptors. Each call
-    reads the current saved output. `output` is null when no preview is available.
+    reads the current saved output. `text_mime_types` lists representations that
+    can be requested explicitly. `output` is null when no preview is available.
 
     Args:
         output_index: Original zero-based output position.
         index: Zero-based cell position.
         cell_id: Cell ID.
+        mime_type: Exact representation from text_mime_types. Omit for the default preview.
         offset: Zero-based text character position.
         length: Maximum text characters to return, if set.
         max_output_chars: Compact output JSON character budget, at least 2.
@@ -199,7 +203,7 @@ async def read_cell_output(
         raise ValueError("max_output_chars must be at least 2")
     async with open_cells(path) as (_, cells):
         position = cell_index(cells, index, cell_id)
-        return cell_output_page(position, cells[position], output_index, offset, length, max_output_chars)
+        return cell_output_page(position, cells[position], output_index, offset, length, max_output_chars, mime_type=mime_type)
 
 
 async def read_cell_image(

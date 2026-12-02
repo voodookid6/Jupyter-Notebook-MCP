@@ -24,7 +24,7 @@ _DEFAULT_TIMEOUT_SECONDS = 60
 class ExecutedCell(CellReference):
     outputs: list[dict[str, Any]] = field(metadata={"description": "Bounded preview of text, errors, and image descriptors."})
     outputs_truncated: bool = field(
-        metadata={"description": "True if an output was clipped or omitted, including rich payloads."},
+        metadata={"description": "True if the preview budget clipped or omitted an output."},
     )
     fresh_kernel: bool = field(
         metadata={"description": "True when this call started the kernel. In a batch, only the first result can be true."},
@@ -33,6 +33,10 @@ class ExecutedCell(CellReference):
     failed: bool = field(metadata={"description": "True if the kernel reported an error for this cell."})
     output_indices: list[int] = field(
         default_factory=list, metadata={"description": "Original zero-based index of each entry in outputs, in preview order."},
+    )
+    output_count: int = field(default=0, metadata={"description": "Total number of saved outputs, including omitted outputs."})
+    outputs_filtered: bool = field(
+        default=False, metadata={"description": "True if the preview deliberately omitted MIME payloads or other output data."},
     )
 
 
@@ -112,16 +116,18 @@ async def execute_cells(
                     failed = True
                 # NBClient replaces outputs only when the cell runs.
                 skipped = not failed and executed.get("outputs") is previous_outputs
-                outputs, output_indices, outputs_truncated = cell_output_preview(executed)
+                preview = cell_output_preview(executed)
                 yield ExecutedCell(
                     index=index,
                     cell_id=cast(str, executed["id"]),
-                    outputs=outputs,
-                    outputs_truncated=outputs_truncated,
+                    outputs=preview.outputs,
+                    outputs_truncated=preview.outputs_truncated,
                     fresh_kernel=started and offset == 0,
                     skipped=skipped,
                     failed=failed,
-                    output_indices=output_indices,
+                    output_indices=preview.output_indices,
+                    output_count=preview.output_count,
+                    outputs_filtered=preview.outputs_filtered,
                 )
                 if failed and not continue_on_error:
                     break

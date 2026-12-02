@@ -17,7 +17,14 @@ from anyio.to_thread import run_sync
 from nbformat import NotebookNode
 
 from ._async_utils import wait_for_task
-from ._notebook_store import cell_index, error_output_text, notebook_lock, open_cells
+from ._notebook_store import (
+    cell_index,
+    error_output_text,
+    notebook_lock,
+    open_cells,
+    textual_output_mime,
+    textual_output_mime_types,
+)
 
 _logger = logging.getLogger(__name__)
 _MAX_SEARCH_MATCHES = 100
@@ -186,13 +193,8 @@ def _output_search_text(output: NotebookNode) -> str:
     if output["output_type"] == "error":
         return error_output_text(output)
 
-    parts: list[str] = []
-    for mime_type, value in cast(dict[str, object], output.get("data", {})).items():
-        if mime_type == "application/json" or mime_type.endswith("+json"):
-            parts.append(dumps(value, ensure_ascii=False, indent=2))
-        elif mime_type.startswith("text/") and isinstance(value, str):
-            parts.append(value)
-    return "\n".join(parts)
+    data = cast(dict[str, object], output.get("data", {}))
+    return "\n".join(textual_output_mime(mime_type, data[mime_type]) for mime_type in textual_output_mime_types(data))
 
 
 def _cell_search_text(

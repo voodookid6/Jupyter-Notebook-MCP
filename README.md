@@ -11,7 +11,7 @@ Cell tools take an existing `.ipynb` path on the server.
 | `notebook_overview` | Return the total cell count and the first top-level heading from each Markdown cell in notebook order. Each heading includes its zero-based cell index, level, and title. The description contains the full source of cell 0 when it is Markdown. |
 | `read_cell` | Read a cell by `index` or `cell_id`. Set `include_outputs: true` to preview stored outputs. |
 | `read_cells` | Read cells in request order by `indices` or `cell_ids`. Set `include_outputs: true` to preview stored outputs. |
-| `read_cell_output` | Read one saved output by its original `output_index`. Pass `next_offset` as `offset` to continue through its text, or set `length` for a smaller page. |
+| `read_cell_output` | Read one saved output by its original `output_index`. Select a textual representation explicitly with `mime_type`. Pass `next_offset` as `offset` to continue. |
 | `read_cell_image` | Retrieve a single saved output as native MCP image content. Provide a cell selector, the original `output_index`, and the exact `mime_type` from its descriptor. |
 | `search_cells` | Find matches by line. Search is literal and case-insensitive by default. Set `regex: true` for Python regular expressions or `case_sensitive: true` to match case. Returns cell indices and IDs, matching lines, and their locations. Optionally restrict the search with `indices` or `cell_ids`. Set `search_outputs: true` to include saved textual outputs. Defaults to 20 matches and caps `limit` at 100. Searches hold the lock for the notebook being searched. The worker times out after five seconds. |
 | `add_cell` | Insert a code, Markdown, or raw cell before `index` or `cell_id`. Omit both to append. |
@@ -30,15 +30,24 @@ Cell tools take an existing `.ipynb` path on the server.
 Tools that return cell outputs preview up to 1,000 characters of compact output JSON
 per cell. The final successful output gets about three quarters of the budget
 and earlier outputs share the rest. Unused space is redistributed. A final
-error gets first claim on the whole budget. `outputs_truncated` indicates that
-output was clipped or omitted from the response. `output_indices` gives the original
-zero-based notebook index of each preview entry, in preview order. This list is
-empty when the response includes no outputs. Use `read_cell` with `include_outputs: true` and a larger
+error gets first claim on the whole budget. `outputs_truncated` indicates budget
+clipping or omission. `outputs_filtered` indicates deliberate filtering, such as
+replacing image payloads with descriptors or omitting alternate MIME representations.
+`output_count` gives the total number of saved outputs, even when previews are disabled.
+`output_indices` maps each returned preview entry to its original zero-based index.
+Use `read_cell` with `include_outputs: true` and a larger
 `max_output_chars` to inspect more saved text. Use `read_cell_output` to page
 through a single output. Its default budget is also 1,000 characters of compact
 output JSON. Offsets count text characters before JSON escaping. Error pages
 include the error name, message, and traceback in order. A null `next_offset`
 marks the end of the available text.
+
+To retrieve an alternate representation found by `search_cells`, call
+`read_cell_output` with the match's `output_index` and the exact `mime_type`.
+`text_mime_types` lists the available choices if you need to look them up.
+Explicit retrieval supports `text/*` and JSON representations, including `+json`
+types such as `application/vnd.plotly.v1+json`. JSON is formatted as text. Use
+the same `mime_type` when continuing a page.
 
 Read and execution previews include streams, plain text, errors, and image
 descriptors under each output's `images` field. A descriptor contains the
@@ -60,7 +69,8 @@ read the cell with `resources/read`.
 Add, edit, and clear results return the cell index, ID, and source hash.
 Edit results also return the source `diff`. Execution results return the
 cell index, ID, and top-level `outputs` preview, along with
-`outputs_truncated`, `fresh_kernel`, `skipped`, and `failed`.
+`output_count`, `output_indices`, `outputs_truncated`, `outputs_filtered`,
+`fresh_kernel`, `skipped`, and `failed`.
 
 Pass the `content_hash` for the cell source you intend to edit, remove, execute, or clear outputs from. Any MCP
 client can use it while it matches the current source on disk. The hash stays

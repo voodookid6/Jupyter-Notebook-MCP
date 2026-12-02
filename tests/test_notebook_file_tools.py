@@ -371,7 +371,11 @@ class NotebookFileToolTests(NotebookTestCase):
         self.assertEqual(default.cell["source"], "print(1)")
         self.assertNotIn("outputs", default.cell)
         self.assertEqual(default.output_indices, [])
+        self.assertEqual(default.output_count, 1)
+        self.assertFalse(default.outputs_truncated)
+        self.assertFalse(default.outputs_filtered)
         self.assertEqual(with_outputs.output_indices, [0])
+        self.assertEqual(with_outputs.output_count, 1)
         self.assertEqual(
             with_outputs.cell["outputs"],
             [{"output_type": "stream", "name": "stdout", "text": "1\n"}],
@@ -426,6 +430,56 @@ class NotebookFileToolTests(NotebookTestCase):
 
         self.assertEqual(self.path.read_bytes(), before)
 
+    async def test_searchable_mime_payloads_can_be_paged_explicitly(self) -> None:
+        html = "<p>HTML needle</p>" + "é\n" * DEFAULT_MAX_OUTPUT_CHARS
+        payload = {"message": "JSON needle", "values": [1, 2]}
+        mime_types = ["text/html", "application/json", "application/vnd.example+json", "model/gltf+json"]
+        notebook = json.loads(self.path.read_bytes())
+        notebook["cells"][0]["outputs"].append({
+            "output_type": "display_data",
+            "data": {
+                mime_types[0]: html, mime_types[1]: payload,
+                mime_types[2]: {"value": "custom JSON needle"}, mime_types[3]: {"value": "model JSON needle"},
+            },
+            "metadata": {},
+        })
+        self.path.write_text(json.dumps(notebook), encoding="utf-8")
+        async with Client(mcp) as client:
+            path = str(self.path)
+            result = await client.call_tool("search_cells", {"path": path, "query": "needle", "search_outputs": True})
+            assert result.structured_content is not None
+            matches = result.structured_content["matches"]
+            self.assertEqual([match["output_index"] for match in matches], [1] * len(mime_types))
+            args = {"path": path, "cell_id": matches[0]["cell_id"], "output_index": matches[0]["output_index"]}
+
+            default = await client.call_tool("read_cell_output", args)
+            assert default.structured_content is not None
+            self.assertIsNone(default.structured_content["output"])
+            self.assertCountEqual(default.structured_content["text_mime_types"], mime_types)
+
+            first = await client.call_tool("read_cell_output", {**args, "mime_type": "text/html"})
+            self.assertTrue(all(isinstance(item, TextContent) for item in first.content))
+            assert first.structured_content is not None
+            first_page = first.structured_content["output"]
+            self.assertLessEqual(
+                len(json.dumps(first_page, separators=(",", ":"), ensure_ascii=False)), DEFAULT_MAX_OUTPUT_CHARS,
+            )
+            offset = first.structured_content["next_offset"]
+            self.assertEqual(offset, len(first_page["data"]["text/html"]))
+            second = await client.call_tool("read_cell_output", {
+                **args, "mime_type": "text/html", "offset": offset, "max_output_chars": 10_000,
+            })
+            assert second.structured_content is not None
+            self.assertIsNone(second.structured_content["next_offset"])
+            self.assertEqual(first_page["data"]["text/html"] + second.structured_content["output"]["data"]["text/html"], html)
+
+            for mime_type in mime_types[1:]:
+                result = await client.call_tool("read_cell_output", {**args, "mime_type": mime_type})
+                assert result.structured_content is not None
+                self.assertEqual(set(result.structured_content["output"]["data"]), {mime_type})
+                self.assertIn("JSON needle", result.structured_content["output"]["data"][mime_type])
+                self.assertIsNone(result.structured_content["next_offset"])
+
     async def test_read_cell_image_requires_an_explicit_output_and_mime_type(self) -> None:
         png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAACklEQVR4nGNgAAAAAgABSK+kcQAAAABJRU5ErkJggg=="
         svg = '<svg xmlns="http://www.w3.org/2000/svg"><text>é</text></svg>'
@@ -454,7 +508,9 @@ class NotebookFileToolTests(NotebookTestCase):
             preview = await call_cell(
                 client, "read_cell", self.path, index=0, include_outputs=True, max_output_chars=10_000,
             )
-            self.assertTrue(preview.outputs_truncated)
+            self.assertFalse(preview.outputs_truncated)
+            self.assertTrue(preview.outputs_filtered)
+            self.assertEqual(preview.output_count, 4)
             self.assertEqual(preview.output_indices, [0, 2, 3])
             self.assertEqual(preview.cell["outputs"][1:], [
                 {"output_type": "display_data", "data": {}, "metadata": {},
@@ -469,6 +525,7 @@ class NotebookFileToolTests(NotebookTestCase):
             first, markdown = batch.structured_content["result"]
             self.assertEqual(first, asdict(preview))
             self.assertNotIn("attachments", markdown["cell"])
+            self.assertEqual(markdown["output_count"], 0)
 
             args = {"path": str(self.path), "cell_id": preview.cell_id, "output_index": 2}
             descriptor = await client.call_tool("read_cell_output", args)
@@ -476,6 +533,8 @@ class NotebookFileToolTests(NotebookTestCase):
             assert descriptor.structured_content is not None
             self.assertEqual(descriptor.structured_content["output"], preview.cell["outputs"][1])
             self.assertIsNone(descriptor.structured_content["next_offset"])
+            rejected = await client.call_tool("read_cell_output", {**args, "mime_type": "image/png"}, raise_on_error=False)
+            self.assertTrue(rejected.is_error)
             unsupported = await client.call_tool("read_cell_output", {**args, "output_index": 1})
             assert unsupported.structured_content is not None
             self.assertIsNone(unsupported.structured_content["output"])
@@ -512,6 +571,7 @@ class NotebookFileToolTests(NotebookTestCase):
         async with Client(mcp) as client:
             preview = await call_cell(client, "read_cell", self.path, index=0, include_outputs=True)
             self.assertTrue(preview.outputs_truncated)
+            self.assertFalse(preview.outputs_filtered)
             limited = preview.cell["outputs"]
             self.assertLessEqual(
                 len(json.dumps(limited, separators=(",", ":"), ensure_ascii=False)), DEFAULT_MAX_OUTPUT_CHARS,

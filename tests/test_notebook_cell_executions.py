@@ -124,6 +124,8 @@ class NotebookExecutionTests(NotebookTestCase):
                 self.assertTrue(all(isinstance(item, TextContent) for item in call_result.content))
             for result in (single.structured_content, *batch.structured_content["result"]):
                 self.assertTrue(result["outputs_truncated"])
+                self.assertTrue(result["outputs_filtered"])
+                self.assertEqual(result["output_count"], 3)
                 self.assertEqual(result["output_indices"], [1, 2])
                 outputs = result["outputs"]
                 self.assertLessEqual(len(json.dumps(outputs, separators=(",", ":"))), DEFAULT_MAX_OUTPUT_CHARS)
@@ -135,7 +137,9 @@ class NotebookExecutionTests(NotebookTestCase):
                     client, "read_cell", self.path, index=result["index"],
                     include_outputs=True, max_output_chars=5 * DEFAULT_MAX_OUTPUT_CHARS,
                 )
-                self.assertTrue(saved.outputs_truncated)
+                self.assertFalse(saved.outputs_truncated)
+                self.assertTrue(saved.outputs_filtered)
+                self.assertEqual(saved.output_count, 3)
                 self.assertEqual(saved.output_indices, [1, 2])
                 display, stream = saved.cell["outputs"]
                 self.assertEqual(display, descriptor)
@@ -162,6 +166,8 @@ class NotebookExecutionTests(NotebookTestCase):
                 client, "execute_cell", self.path, ExecutedCell, index=0, content_hash=cell.content_hash,
             )
             self.assertTrue(result.outputs_truncated)
+            self.assertFalse(result.outputs_filtered)
+            self.assertEqual(result.output_count, 3)
             outputs = result.outputs
             self.assertLessEqual(len(json.dumps(outputs, separators=(",", ":"))), DEFAULT_MAX_OUTPUT_CHARS)
             self.assertEqual([output["output_type"] for output in outputs], ["display_data"] * 3)

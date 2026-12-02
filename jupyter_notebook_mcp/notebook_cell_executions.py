@@ -7,9 +7,10 @@ from typing import Any, cast
 from anyio.to_thread import run_sync
 from fastmcp import Context
 from fastmcp.exceptions import ToolError
-from nbclient.exceptions import CellExecutionError, CellTimeoutError
+from nbclient.exceptions import CellExecutionError
+from nbformat import NotebookNode
 
-from ._kernel_pool import KernelPool, KernelStatus
+from ._kernel_pool import ExecutionTimeout, KernelPool, KernelStatus
 from ._notebook_store import (
     CellReference,
     CellTarget,
@@ -65,13 +66,14 @@ async def execute_cell(
     """Run one code cell on the notebook's kernel, save its outputs, and return a preview.
     Provide exactly one selector. `fresh_kernel` signals startup, `skipped` signals
     that the cell did not run, and `failed` signals a kernel-reported error.
-    A timeout stops the kernel and includes a bounded output preview in the tool error.
+    A timeout interrupts the kernel and includes a bounded output preview in the tool error.
+    If the interrupt also times out, the server restarts the kernel and reports the reset.
 
     Args:
         content_hash: Current source hash.
         index: Zero-based cell position.
         cell_id: Cell ID.
-        timeout: Maximum execution time in seconds.
+        timeout: Maximum time in seconds to wait for the execution reply.
         python_executable: Absolute path to the client's Python on the server.
     """
     target = CellTarget(content_hash, index=index, cell_id=cell_id)
@@ -92,12 +94,13 @@ async def execute_cells(
 ) -> AsyncIterator[ExecutedCell]:
     """Run code cells in request order on one kernel. Validate all targets first and
     save once, including outputs collected before a failure. A timeout ends the
-    batch and stops the kernel. The error includes the timed-out cell's bounded
-    output preview. Only the first result can report `fresh_kernel`.
+    batch and interrupts the kernel. If the interrupt also times out, the server
+    restarts the kernel and reports the reset. The error includes the timed-out
+    cell's bounded output preview. Only the first result can report `fresh_kernel`.
 
     Args:
         targets: Nonempty list of distinct code cells, each with one selector and its current source hash.
-        timeout: Maximum execution time in seconds per cell.
+        timeout: Maximum time in seconds per cell to wait for the execution reply.
         python_executable: Absolute path to the client's Python on the server.
         continue_on_error: Run later cells after a kernel-reported cell error.
     """
@@ -105,6 +108,7 @@ async def execute_cells(
         raise ValueError("Cell timeout must be a positive number of seconds")
     async with open_notebook_for_execution(path, targets) as (notebook_path, notebook, selected):
         pool = cast(KernelPool, ctx.lifespan_context["kernels"])
+        timed_out: tuple[int, NotebookNode, ExecutionTimeout] | None = None
         async with pool.use_kernel(notebook_path, notebook, python_executable) as (client, started):
             client.use_notebook(notebook)
             client.timeout = timeout
@@ -113,11 +117,9 @@ async def execute_cells(
                 try:
                     executed = await client.async_execute_cell(cell, index)
                     failed = False
-                except CellTimeoutError as error:
-                    preview = cell_output_preview(cell)
-                    details = {"index": index, "cell_id": cell["id"], **asdict(preview)}
-                    encoded = dumps(details, ensure_ascii=False, separators=(",", ":"))
-                    raise ToolError(f"{error}\nPartial output preview:\n{encoded}") from error
+                except ExecutionTimeout as error:
+                    timed_out = (index, cell, error)
+                    break
                 except CellExecutionError:
                     # NBClient has already collected the outputs on the input cell.
                     executed = cell
@@ -139,6 +141,32 @@ async def execute_cells(
                 )
                 if failed and not continue_on_error:
                     break
+
+        if timed_out is not None:
+            index, cell, error = timed_out
+            kernel_reset = False
+            recovery = "The interrupt completed and the kernel was kept."
+            if error.interrupt_timed_out:
+                try:
+                    await pool.stop(notebook_path)
+                    kernel_reset = True
+                    python_override = str(client.python_override) if client.python_override is not None else None
+                    async with pool.use_kernel(notebook_path, notebook, python_override):
+                        pass
+                except Exception as restart_error:
+                    recovery = f"The interrupt timed out. Kernel restart failed: {restart_error}"
+                    if kernel_reset:
+                        recovery += " The previous kernel's in-memory state was lost."
+                else:
+                    recovery = "The interrupt timed out. The kernel was reset and its in-memory state was lost."
+            details = {
+                "index": index,
+                "cell_id": cell["id"],
+                "kernel_reset": kernel_reset,
+                **asdict(cell_output_preview(cell)),
+            }
+            encoded = dumps(details, ensure_ascii=False, separators=(",", ":"))
+            raise ToolError(f"{error}\n{recovery}\nPartial output preview:\n{encoded}") from error
 
 
 async def kernel_status(ctx: Context, path: str) -> KernelStatus:

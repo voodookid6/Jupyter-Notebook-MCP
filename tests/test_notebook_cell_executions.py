@@ -1,14 +1,17 @@
 import asyncio
 import json
+from collections import deque
 from os import environ, name
 from pathlib import Path
 from sys import executable
 from sysconfig import get_path
 from typing import Any
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 from venv import EnvBuilder
 
 from fastmcp import Client
+from jupyter_client.asynchronous.client import AsyncKernelClient
+from jupyter_client.manager import AsyncKernelManager
 from mcp.types import TextContent
 from nbclient import NotebookClient
 from nbformat import NotebookNode
@@ -190,13 +193,24 @@ class NotebookExecutionTests(NotebookTestCase):
     async def test_execution_timeout_applies_to_each_cell(self) -> None:
         output_length = 2 * DEFAULT_MAX_OUTPUT_CHARS
         write_notebook(
-            self.path, source=f"from time import sleep\nprint('partial ' + 'x' * {output_length}, flush=True)\nsleep(5)",
+            self.path,
+            source=(
+                "from time import sleep\n"
+                f"print('partial ' + 'x' * {output_length}, flush=True)\n"
+                "try:\n"
+                "    while True:\n"
+                "        pass\n"
+                "except KeyboardInterrupt:\n"
+                "    sleep(0.2)\n"
+                "    interrupts = globals().get('interrupts', 0) + 1\n"
+                "    print('interrupt cleanup complete', flush=True)"
+            ),
         )
         full_output = "partial " + "x" * output_length + "\n"
         path_arg = {"path": str(self.path)}
         async with Client(mcp) as client:
             slow = await call_cell(client, "read_cell", self.path, index=0)
-            quick = await call_tool_as(client, "add_cell", self.path, CellVersion, source="print('quick')")
+            quick = await call_tool_as(client, "add_cell", self.path, CellVersion, source="print(interrupts)")
             slow_target = {"index": 0, "content_hash": slow.content_hash}
             quick_target = {"cell_id": quick.cell_id, "content_hash": quick.content_hash}
 
@@ -210,19 +224,21 @@ class NotebookExecutionTests(NotebookTestCase):
                     error = timed_out.content[0]
                     assert isinstance(error, TextContent)
                     self.assertIn("timed out", error.text)
-                    self.assertIn("sleep(5)", error.text)
+                    self.assertIn("while True", error.text)
                     preview = json.loads(error.text.rsplit("\nPartial output preview:\n", 1)[1])
                     self.assertEqual((preview["index"], preview["cell_id"]), (0, slow.cell_id))
-                    self.assertEqual(preview["output_count"], 1)
-                    self.assertEqual(preview["output_indices"], [0])
+                    self.assertIs(preview["kernel_reset"], False)
+                    self.assertEqual(preview["output_count"], 2)
+                    self.assertEqual(preview["output_indices"], [0, 1])
                     self.assertTrue(preview["outputs_truncated"])
                     self.assertFalse(preview["outputs_filtered"])
                     self.assertLessEqual(
                         len(json.dumps(preview["outputs"], separators=(",", ":"))), DEFAULT_MAX_OUTPUT_CHARS,
                     )
-                    [output] = preview["outputs"]
+                    output, cleanup = preview["outputs"]
                     self.assertTrue(output["text"].startswith("partial "))
                     self.assertTrue(full_output.startswith(output["text"]))
+                    self.assertEqual(cleanup["text"], "interrupt cleanup complete\n")
                     timed_out_cell = await call_cell(client, "read_cell", self.path, index=0, include_outputs=True)
                     saved_output = await client.call_tool("read_cell_output", {
                         **path_arg, "index": 0, "output_index": 0, "max_output_chars": 3 * DEFAULT_MAX_OUTPUT_CHARS,
@@ -232,12 +248,200 @@ class NotebookExecutionTests(NotebookTestCase):
                     self.assertEqual(timed_out_cell.cell["outputs"], preview["outputs"])
                     if tool == "execute_cells":
                         saved = await call_cell(client, "read_cell", self.path, cell_id=quick.cell_id, include_outputs=True)
-                        self.assertEqual(saved.cell["outputs"][0]["text"], "quick\n")
-                    stopped = await client.call_tool("stop_kernel", path_arg)
-                    self.assertEqual(stopped.structured_content, {"stopped": False})
+                        self.assertEqual(saved.cell["outputs"][0]["text"], "1\n")
+
+            recovered = await client.call_tool("execute_cell", {**path_arg, **quick_target})
+            assert recovered.structured_content is not None
+            self.assertIs(recovered.structured_content["fresh_kernel"], False)
+            self.assertEqual(recovered.structured_content["outputs"][0]["text"], "2\n")
+
+    async def test_only_the_kernel_that_stays_busy_after_an_interrupt_is_reset(self) -> None:
+        caught = self.directory / "interrupt-caught"
+        write_notebook(self.path, source=(
+            "from pathlib import Path\n"
+            "try:\n"
+            "    while True:\n"
+            "        pass\n"
+            "except KeyboardInterrupt:\n"
+            f"    Path({str(caught)!r}).touch()\n"
+            "    while True:\n"
+            "        pass"
+        ))
+        other = self.directory / "other.ipynb"
+        write_notebook(other, source="runs = globals().get('runs', 0) + 1\nprint(runs)")
+
+        async with Client(mcp) as client:
+            cell = await call_cell(client, "read_cell", self.path, index=0)
+            other_cell = await call_cell(client, "read_cell", other, index=0)
+            other_args = {"path": str(other), "index": 0, "content_hash": other_cell.content_hash}
+            await client.call_tool("execute_cell", other_args)
+            with patch("jupyter_notebook_mcp._kernel_pool._INTERRUPT_TIMEOUT_SECONDS", 3):
+                async with asyncio.TaskGroup() as tasks:
+                    timed_out = tasks.create_task(client.call_tool("execute_cell", {
+                        "path": str(self.path), "index": 0, "content_hash": cell.content_hash, "timeout": 1,
+                    }, raise_on_error=False))
+                    async with asyncio.timeout(15):
+                        while not caught.is_file():
+                            self.assertFalse(timed_out.done(), "Execution ended before the cell caught KeyboardInterrupt")
+                            await asyncio.sleep(0.05)
+                    overlapping = await asyncio.wait_for(client.call_tool("execute_cell", other_args), timeout=5)
+                    self.assertFalse(timed_out.done(), "The second notebook should run during recovery")
+                    assert overlapping.structured_content is not None
+                    self.assertEqual(overlapping.structured_content["outputs"][0]["text"], "2\n")
+                result = timed_out.result()
+
+            self.assertTrue(result.is_error)
+            [error] = result.content
+            assert isinstance(error, TextContent)
+            preview = json.loads(error.text.rsplit("\nPartial output preview:\n", 1)[1])
+            self.assertIs(preview["kernel_reset"], True)
+            unaffected = await client.call_tool("execute_cell", other_args)
+            assert unaffected.structured_content is not None
+            self.assertIs(unaffected.structured_content["fresh_kernel"], False)
+            self.assertEqual(unaffected.structured_content["outputs"][0]["text"], "3\n")
+
+    async def test_uncaught_keyboard_interrupt_is_saved_without_resetting_the_kernel(self) -> None:
+        write_notebook(self.path, source="sentinel = 42\nwhile True:\n    pass")
+        path_arg = {"path": str(self.path)}
+        async with Client(mcp) as client:
+            cell = await call_cell(client, "read_cell", self.path, index=0)
+            timed_out = await client.call_tool("execute_cell", {
+                **path_arg, "index": 0, "content_hash": cell.content_hash, "timeout": 1,
+            }, raise_on_error=False)
+            self.assertTrue(timed_out.is_error)
+            [error] = timed_out.content
+            assert isinstance(error, TextContent)
+            preview = json.loads(error.text.rsplit("\nPartial output preview:\n", 1)[1])
+            self.assertIs(preview["kernel_reset"], False)
+            self.assertEqual(preview["outputs"][0]["ename"], "KeyboardInterrupt")
+            saved = await call_cell(client, "read_cell", self.path, index=0, include_outputs=True)
+            self.assertEqual(saved.cell["outputs"][0]["ename"], "KeyboardInterrupt")
+
+            reader = await call_tool_as(client, "add_cell", self.path, CellVersion, source="print(sentinel)")
+            recovered = await client.call_tool("execute_cell", {
+                **path_arg, "cell_id": reader.cell_id, "content_hash": reader.content_hash,
+            })
+            assert recovered.structured_content is not None
+            self.assertIs(recovered.structured_content["fresh_kernel"], False)
+            self.assertEqual(recovered.structured_content["outputs"][0]["text"], "42\n")
+
+    async def test_iopub_recovery_accepts_late_output_and_idle_only_for_the_timed_out_request(self) -> None:
+        write_notebook(self.path, source="sentinel = True\nprint('before the timeout', flush=True)")
+        path_arg = {"path": str(self.path)}
+        pending: deque[dict[str, Any]] = deque()
+        process_message = NotebookClient.process_message
+
+        def defer_idle(
+            client: NotebookClient, message: dict[str, Any], cell: NotebookNode, cell_index: int,
+        ) -> NotebookNode | None:
+            if (
+                not message.get("recovered")
+                and message["msg_type"] == "status"
+                and message["content"]["execution_state"] == "idle"
+            ):
+                unrelated = {**message["parent_header"], "msg_id": "unrelated-request"}
+                late_output = {
+                    **message,
+                    "msg_type": "stream",
+                    "header": {**message["header"], "msg_type": "stream"},
+                    "content": {"name": "stdout", "text": "after the timeout\n"},
+                }
+                pending.extend((
+                    {**message, "parent_header": unrelated},
+                    {**late_output, "parent_header": unrelated, "content": {"name": "stdout", "text": "unrelated\n"}},
+                    late_output,
+                    {**message, "recovered": True},
+                ))
+                return None
+            return process_message(client, message, cell, cell_index)
+
+        async def deliver_pending(_client: AsyncKernelClient, *, timeout: float) -> dict[str, Any]:
+            return pending.popleft()
+
+        async with Client(mcp) as client:
+            cell = await call_cell(client, "read_cell", self.path, index=0)
+            with (
+                patch.object(NotebookClient, "process_message", new=defer_idle),
+                patch.object(AsyncKernelClient, "get_iopub_msg", new=deliver_pending),
+                patch.object(AsyncKernelManager, "interrupt_kernel", new_callable=AsyncMock) as interrupt,
+                patch("jupyter_notebook_mcp._kernel_pool._INTERRUPT_TIMEOUT_SECONDS", 1),
+            ):
+                result = await client.call_tool("execute_cell", {
+                    **path_arg, "index": 0, "content_hash": cell.content_hash,
+                }, raise_on_error=False)
+
+            interrupt.assert_awaited_once()
+            self.assertFalse(pending)
+            self.assertTrue(result.is_error)
+            [error] = result.content
+            assert isinstance(error, TextContent)
+            self.assertIn("Timeout waiting for IOPub output", error.text)
+            preview = json.loads(error.text.rsplit("\nPartial output preview:\n", 1)[1])
+            self.assertIs(preview["kernel_reset"], False)
+            self.assertEqual([output["text"] for output in preview["outputs"]], ["before the timeout\n", "after the timeout\n"])
+            saved = await call_cell(client, "read_cell", self.path, index=0, include_outputs=True)
+            self.assertEqual(saved.cell["outputs"], preview["outputs"])
+
+            reader = await call_tool_as(client, "add_cell", self.path, CellVersion, source="print(sentinel)")
+            recovered = await client.call_tool("execute_cell", {
+                **path_arg, "cell_id": reader.cell_id, "content_hash": reader.content_hash,
+            })
+            assert recovered.structured_content is not None
+            self.assertIs(recovered.structured_content["fresh_kernel"], False)
+            self.assertEqual(recovered.structured_content["outputs"][0]["text"], "True\n")
+
+    async def test_failed_replacement_reports_lost_state_and_keeps_timeout_output(self) -> None:
+        write_notebook(self.path, source=(
+            "sentinel = True\n"
+            "print('before the timeout', flush=True)\n"
+            "try:\n"
+            "    while True:\n"
+            "        pass\n"
+            "except KeyboardInterrupt:\n"
+            "    print('interrupt caught', flush=True)\n"
+            "    while True:\n"
+            "        pass"
+        ))
+        path_arg = {"path": str(self.path)}
+        with patch("jupyter_notebook_mcp._kernel_pool._INTERRUPT_TIMEOUT_SECONDS", 1):
+            async with Client(mcp) as client:
+                slow = await call_cell(client, "read_cell", self.path, index=0)
+                reader = await call_tool_as(client, "add_cell", self.path, CellVersion, source="print('sentinel' in globals())")
+                reader_args = {**path_arg, "cell_id": reader.cell_id, "content_hash": reader.content_hash}
+                await client.call_tool("execute_cell", reader_args)
+
+                with patch.object(
+                    NotebookClient, "async_start_new_kernel_client", side_effect=RuntimeError("replacement failed"),
+                ):
+                    result = await client.call_tool("execute_cell", {
+                        **path_arg, "index": 0, "content_hash": slow.content_hash, "timeout": 1,
+                    }, raise_on_error=False)
+
+                self.assertTrue(result.is_error)
+                [error] = result.content
+                assert isinstance(error, TextContent)
+                self.assertIn("replacement failed", error.text)
+                self.assertIn("in-memory state was lost", error.text)
+                preview = json.loads(error.text.rsplit("\nPartial output preview:\n", 1)[1])
+                self.assertIs(preview["kernel_reset"], True)
+                saved = await call_cell(client, "read_cell", self.path, index=0, include_outputs=True)
+                self.assertEqual(preview["outputs"], [
+                    {"output_type": "stream", "name": "stdout", "text": "before the timeout\n"},
+                    {"output_type": "stream", "name": "stdout", "text": "interrupt caught\n"},
+                ])
+                self.assertEqual(saved.cell["outputs"], preview["outputs"])
+                status = await client.call_tool("kernel_status", path_arg)
+                self.assertEqual(status.structured_content, {"alive": False, "busy": None})
+
+                recovered = await client.call_tool("execute_cell", reader_args)
+                assert recovered.structured_content is not None
+                self.assertIs(recovered.structured_content["fresh_kernel"], True)
+                self.assertEqual(recovered.structured_content["outputs"][0]["text"], "False\n")
 
     async def test_iopub_timeout_after_execute_reply_stops_batch_and_preserves_partial_output(self) -> None:
-        write_notebook(self.path, source="print('partial', flush=True)")
+        write_notebook(self.path, source="sentinel = True\nprint('partial', flush=True)")
+        self.enterContext(patch.dict(environ))
+        environ.pop("JUPYTER_NOTEBOOK_MCP_PYTHON_EXECUTABLE")
         process_message = NotebookClient.process_message
 
         def drop_idle(
@@ -249,24 +453,31 @@ class NotebookExecutionTests(NotebookTestCase):
 
         async with Client(mcp) as client:
             first = await call_cell(client, "read_cell", self.path, index=0)
-            later = await call_tool_as(client, "add_cell", self.path, CellVersion, source="print('later')")
+            first_target = {"cell_id": first.cell_id, "content_hash": first.content_hash}
+            await client.call_tool("execute_cell", {
+                "path": str(self.path), **first_target, "python_executable": executable,
+            })
+            later = await call_tool_as(client, "add_cell", self.path, CellVersion, source="print('sentinel' in globals())")
+            later_target = {"cell_id": later.cell_id, "content_hash": later.content_hash}
             args = {
                 "path": str(self.path),
-                "targets": [
-                    {"cell_id": cell.cell_id, "content_hash": cell.content_hash}
-                    for cell in (first, later)
-                ],
+                "targets": [first_target, later_target],
                 "continue_on_error": True,
             }
-            with patch.object(NotebookClient, "process_message", new=drop_idle):
+            with (
+                patch.object(NotebookClient, "process_message", new=drop_idle),
+                patch("jupyter_notebook_mcp._kernel_pool._INTERRUPT_TIMEOUT_SECONDS", 1),
+            ):
                 result = await client.call_tool("execute_cells", args, raise_on_error=False)
 
             self.assertTrue(result.is_error)
             [error] = result.content
             assert isinstance(error, TextContent)
             self.assertIn("Timeout waiting for IOPub output", error.text)
+            self.assertIn("The kernel was reset", error.text)
             preview = json.loads(error.text.rsplit("\nPartial output preview:\n", 1)[1])
             self.assertEqual((preview["index"], preview["cell_id"]), (0, first.cell_id))
+            self.assertIs(preview["kernel_reset"], True)
             self.assertFalse(preview["outputs_truncated"])
             partial = await call_cell(client, "read_cell", self.path, index=0, include_outputs=True)
             self.assertEqual(preview["outputs"], [{"output_type": "stream", "name": "stdout", "text": "partial\n"}])
@@ -274,8 +485,11 @@ class NotebookExecutionTests(NotebookTestCase):
             untouched = await call_cell(client, "read_cell", self.path, cell_id=later.cell_id, include_outputs=True)
             self.assertEqual(untouched.cell["outputs"], [])
             self.assertIsNone(untouched.cell["execution_count"])
-            stopped = await client.call_tool("stop_kernel", {"path": str(self.path)})
-            self.assertEqual(stopped.structured_content, {"stopped": False})
+            status = await client.call_tool("kernel_status", {"path": str(self.path)})
+            self.assertEqual(status.structured_content, {"alive": True, "busy": False})
+            recovered = await client.call_tool("execute_cell", {"path": str(self.path), **later_target})
+            assert recovered.structured_content is not None
+            self.assertEqual(recovered.structured_content["outputs"][0]["text"], "False\n")
 
     async def test_idle_kernel_expires(self) -> None:
         write_notebook(self.path, source="print('fresh' if 'used' not in globals() else 'reused'); used = True")
@@ -407,7 +621,10 @@ class NotebookExecutionTests(NotebookTestCase):
         async with Client(mcp) as client:
             reader = await call_cell(client, "read_cell", self.path, index=0)
             setup = await call_tool_as(client, "add_cell", self.path, CellVersion, source="value = 42")
-            failing = await call_tool_as(client, "add_cell", self.path, CellVersion, source="raise ValueError('example')")
+            failing = await call_tool_as(
+                client, "add_cell", self.path, CellVersion,
+                source="class CellTimeoutError(Exception):\n    pass\nraise CellTimeoutError('raised by user code')",
+            )
             path_arg = {"path": str(self.path)}
             setup_target = {"cell_id": setup.cell_id, "content_hash": setup.content_hash}
             reader_target = {"index": 0, "content_hash": reader.content_hash}
@@ -430,7 +647,7 @@ class NotebookExecutionTests(NotebookTestCase):
             first, second, third = executed.structured_content["result"]
             self.assertEqual([first["index"], second["index"], third["index"]], [1, 2, 0])
             self.assertEqual([first["fresh_kernel"], second["fresh_kernel"], third["fresh_kernel"]], [True, False, False])
-            self.assertEqual(second["outputs"][0]["ename"], "ValueError")
+            self.assertEqual(second["outputs"][0]["ename"], "CellTimeoutError")
             self.assertEqual(third["outputs"][0]["text"], "42\n")
             saved = await call_cell(client, "read_cell", self.path, index=0, include_outputs=True)
             self.assertEqual(saved.cell["outputs"], third["outputs"])

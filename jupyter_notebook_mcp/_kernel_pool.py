@@ -6,15 +6,18 @@ from dataclasses import dataclass, field
 from math import isfinite
 from os import close, getenv
 from pathlib import Path
+from queue import Empty
 from subprocess import DEVNULL
 from sys import executable
-from typing import Protocol, cast
+from time import monotonic
+from typing import Any, Protocol, cast
 
 from fastmcp.server.lifespan import lifespan
+from jupyter_client.asynchronous.client import AsyncKernelClient
 from jupyter_client.kernelspec import KernelSpec, KernelSpecManager, NoSuchKernel
 from jupyter_client.manager import AsyncKernelManager
 from nbclient import NotebookClient
-from nbclient.exceptions import DeadKernelError
+from nbclient.exceptions import CellExecutionComplete, CellTimeoutError, DeadKernelError
 from nbformat import NotebookNode
 
 from ._async_utils import wait_for_task
@@ -25,6 +28,14 @@ _PYTHON_SETTING = "JUPYTER_NOTEBOOK_MCP_PYTHON_EXECUTABLE"
 _MAX_KERNEL_START_RETRIES = 2
 _IDLE_SHUTDOWN_RETRY_SECONDS = 1.0
 _MAX_IDLE_SHUTDOWN_RETRY_SECONDS = 60.0
+_INTERRUPT_TIMEOUT_SECONDS = 5
+_TIMEOUT_REPLY = object()
+
+
+class ExecutionTimeout(CellTimeoutError):
+    def __init__(self, message: str, *, interrupt_timed_out: bool) -> None:
+        super().__init__(message)
+        self.interrupt_timed_out = interrupt_timed_out
 
 
 class _KernelManager(Protocol):
@@ -83,19 +94,69 @@ def _make_manager(notebook: NotebookNode, python_path: Path | None) -> tuple[Asy
 
 
 class _NotebookClient(NotebookClient):
-    def __init__(self, notebook: NotebookNode, manager: AsyncKernelManager) -> None:
+    def __init__(self, notebook: NotebookNode, manager: AsyncKernelManager, python_override: Path | None) -> None:
         super().__init__(
             notebook,
             km=manager,
             force_raise_errors=True,
-            raise_on_iopub_timeout=True,
+            interrupt_on_timeout=True,
+            error_on_timeout={
+                "ename": "CellTimeoutError", "evalue": "Cell execution timed out", "traceback": [],
+                "timeout_marker": _TIMEOUT_REPLY,
+            },
+            iopub_timeout=_INTERRUPT_TIMEOUT_SECONDS,
             record_timing=False,
-            on_cell_execute=self._clear_replaced_displays,
+            on_cell_execute=self._prepare_cell,
+            on_cell_executed=self._check_cell_completion,
         )
+        self.python_override = python_override
+        self._cell_idle = False
 
-    def _clear_replaced_displays(self, *, cell_index: int, **_: object) -> None:
+    def _prepare_cell(self, *, cell_index: int, **_: object) -> None:
+        self._cell_idle = False
         # NBClient replaces the cell's outputs after this hook.
         self.clear_display_id_mapping(cell_index)
+
+    def process_message(self, msg: dict[str, Any], cell: NotebookNode, cell_index: int) -> NotebookNode | None:
+        try:
+            return super().process_message(msg, cell, cell_index)
+        except CellExecutionComplete:
+            self._cell_idle = True
+            raise
+
+    async def _check_cell_completion(
+        self, *, cell: NotebookNode, cell_index: int, execute_reply: dict[str, Any],
+    ) -> None:
+        if execute_reply["content"].get("timeout_marker") is _TIMEOUT_REPLY:
+            # NBClient sent the interrupt and waited for the original cell's IOPub idle message.
+            timeout = self.timeout
+            assert timeout is not None
+            error = CellTimeoutError.error_from_timeout_and_cell("Cell execution timed out", timeout, cell)
+            raise ExecutionTimeout(str(error), interrupt_timed_out=not self._cell_idle)
+        if self._cell_idle:
+            return
+
+        error = CellTimeoutError.error_from_timeout_and_cell("Timeout waiting for IOPub output", self.iopub_timeout, cell)
+        assert self.km is not None
+        try:
+            await cast(_KernelManager, self.km).interrupt_kernel()
+            await self._wait_for_cell_idle(execute_reply["parent_header"]["msg_id"], cell, cell_index)
+        except (Empty, TimeoutError):
+            raise ExecutionTimeout(str(error), interrupt_timed_out=True) from error
+        raise ExecutionTimeout(str(error), interrupt_timed_out=False) from error
+
+    async def _wait_for_cell_idle(self, msg_id: str, cell: NotebookNode, index: int) -> None:
+        client = self.kc
+        assert isinstance(client, AsyncKernelClient)
+        deadline = monotonic() + _INTERRUPT_TIMEOUT_SECONDS
+        while (remaining := deadline - monotonic()) > 0:
+            message = await client.get_iopub_msg(timeout=remaining)
+            if message["parent_header"].get("msg_id") == msg_id:
+                try:
+                    self.process_message(message, cell, index)
+                except CellExecutionComplete:
+                    return
+        raise TimeoutError
 
     def use_notebook(self, notebook: NotebookNode) -> None:
         if self.nb is notebook:
@@ -170,7 +231,7 @@ class KernelPool:
         retries = 0
         while True:
             manager, launcher = _make_manager(notebook, requested)
-            client = _NotebookClient(notebook, manager)
+            client = _NotebookClient(notebook, manager, requested)
             stderr = KernelStderr()
             kernel = _Kernel(cast(_KernelManager, manager), client, launcher, stderr)
             self._kernels[path] = kernel

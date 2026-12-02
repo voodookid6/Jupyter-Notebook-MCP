@@ -84,11 +84,13 @@ changed or the file was removed, read the latest notebook before retrying. A sav
 preserves the timestamp or occurs between the check and replacement can still be missed.
 
 Execution starts a kernel on demand and reuses it for the same notebook.
-Each cell gets a 60-second execution timeout by default. A timeout waiting for
-the execution reply or for the IOPub output stream to finish stops the kernel
-and saves any outputs collected before the timeout. The tool error includes a
-bounded preview of the timed-out cell's outputs. In a batch, read earlier cells
-from the saved notebook to recover their outputs.
+NBClient waits up to 60 seconds for each execution reply by default and uses a
+separate five-second timeout for IOPub output. Either timeout ends the batch
+and interrupts that notebook's kernel. The server gives the interrupted cell
+five seconds to reach idle. If recovery times out, the server restarts that
+kernel and reports the loss of in-memory state. The error includes
+`kernel_reset` and a bounded preview of the timed-out cell's outputs. The
+notebook saves the collected outputs, including outputs from earlier cells.
 `fresh_kernel` is true when a call starts a kernel. For `execute_cells`, that flag
 appears on the first result only. `skipped` is true for blank code cells and code cells
 tagged `skip-execution`. Their output preview comes from the saved notebook.

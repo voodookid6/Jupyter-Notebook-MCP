@@ -252,6 +252,7 @@ class NotebookExecutionTests(NotebookTestCase):
                     self.assertEqual(saved_output.structured_content["output"]["text"], full_output)
                     self.assertEqual(timed_out_cell.cell["outputs"], preview["outputs"])
                     if tool == "execute_cells":
+                        self.assertIs(preview["fresh_kernel"], False)
                         saved = await call_cell(client, "read_cell", self.path, cell_id=quick.cell_id, include_outputs=True)
                         self.assertEqual(saved.cell["outputs"][0]["text"], "1\n")
 
@@ -543,6 +544,40 @@ class NotebookExecutionTests(NotebookTestCase):
                 assert restarted.structured_content is not None
                 self.assertIs(restarted.structured_content["fresh_kernel"], True)
                 self.assertEqual(restarted.structured_content["outputs"][0]["text"], "fresh\n")
+
+    async def test_timeout_reports_fresh_kernel_after_previous_kernel_expires(self) -> None:
+        write_notebook(self.path, source="sentinel = True")
+        path_arg = {"path": str(self.path)}
+        settings = {"JUPYTER_NOTEBOOK_MCP_KERNEL_IDLE_TIMEOUT_SECONDS": "0.25"}
+        with patch.dict(environ, settings):
+            async with Client(mcp) as client:
+                setup = await call_cell(client, "read_cell", self.path, index=0)
+                slow = await call_tool_as(client, "add_cell", self.path, CellVersion, source=(
+                    "print('sentinel' in globals(), flush=True)\n"
+                    "try:\n"
+                    "    while True:\n"
+                    "        pass\n"
+                    "except KeyboardInterrupt:\n"
+                    "    pass"
+                ))
+                await client.call_tool("execute_cell", {**path_arg, "index": 0, "content_hash": setup.content_hash})
+                async with asyncio.timeout(10):
+                    while True:
+                        status = await client.call_tool("kernel_status", path_arg)
+                        if status.structured_content == {"alive": False, "busy": None}:
+                            break
+                        await asyncio.sleep(0.05)
+
+                result = await client.call_tool("execute_cell", {
+                    **path_arg, "cell_id": slow.cell_id, "content_hash": slow.content_hash, "timeout": 1,
+                }, raise_on_error=False)
+                self.assertTrue(result.is_error)
+                [error] = result.content
+                assert isinstance(error, TextContent)
+                preview = json.loads(error.text.rsplit("\nPartial output preview:\n", 1)[1])
+                self.assertIs(preview["fresh_kernel"], True)
+                self.assertIs(preview["kernel_reset"], False)
+                self.assertEqual(preview["outputs"], [{"output_type": "stream", "name": "stdout", "text": "False\n"}])
 
     async def test_failed_kernel_start_leaves_no_kernel_to_reuse(self) -> None:
         async def fail_to_connect(_client: NotebookClient) -> None:

@@ -77,7 +77,7 @@ async def execute_cell(
     """Run one code cell on the notebook's kernel, save its outputs, and return a preview.
     Provide exactly one selector. `fresh_kernel` signals startup, `skipped` signals
     that the cell did not run, and `failed` signals a kernel-reported error.
-    A timeout interrupts the kernel and includes a bounded output preview in the tool error.
+    A timeout interrupts the kernel and reports `fresh_kernel` and a bounded output preview.
     If the interrupt also times out, the server stops the kernel and reports the lost state.
 
     Args:
@@ -107,7 +107,8 @@ async def execute_cells(
     save once, including outputs collected before a failure. A timeout ends the
     batch and interrupts the kernel. If the interrupt also times out, the server
     stops the kernel and reports the lost state. The error includes the timed-out
-    cell's bounded output preview. Only the first result can report `fresh_kernel`.
+    cell's bounded output preview and whether the call started the kernel (`fresh_kernel`).
+    Among returned cell results, only the first can set `fresh_kernel` to true.
 
     Args:
         targets: Nonempty list of distinct code cells, each with one selector and its current source hash.
@@ -168,6 +169,7 @@ async def execute_cells(
             details = {
                 "index": index,
                 "cell_id": cell["id"],
+                "fresh_kernel": started,
                 "kernel_reset": kernel_reset,
                 **asdict(cell_output_preview(cell)),
             }

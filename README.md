@@ -91,8 +91,8 @@ and interrupts that notebook's kernel. The server gives the interrupted cell
 five seconds to reach idle. If recovery times out, the server stops that kernel
 and reports the loss of in-memory state as `kernel_reset: true`. A later
 execution can start a fresh kernel. The timeout error includes the duration,
-cell identity, recovery status, and a bounded output preview. The notebook saves
-the collected outputs, including outputs from earlier cells.
+cell identity, `fresh_kernel`, recovery status, and a bounded output preview.
+The notebook saves the collected outputs, including outputs from earlier cells.
 `fresh_kernel` is true when a call starts a kernel. For `execute_cells`, that flag
 appears on the first result only. `skipped` is true for blank code cells and code cells
 tagged `skip-execution`. Their output preview comes from the saved notebook.

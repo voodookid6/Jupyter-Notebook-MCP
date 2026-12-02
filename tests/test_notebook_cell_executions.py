@@ -576,6 +576,14 @@ class NotebookExecutionTests(NotebookTestCase):
             self.assertIs(recovered.structured_content["fresh_kernel"], True)
             self.assertEqual(recovered.structured_content["outputs"][0]["text"], "False\n")
 
+    async def _wait_for_kernel_exit(self, client: Client) -> None:
+        async with asyncio.timeout(10):
+            while True:
+                status = await client.call_tool("kernel_status", {"path": str(self.path)})
+                if status.structured_content == {"alive": False, "busy": None}:
+                    return
+                await asyncio.sleep(0.05)
+
     async def test_idle_kernel_expires(self) -> None:
         write_notebook(self.path, source="print('fresh' if 'used' not in globals() else 'reused'); used = True")
         settings = {"JUPYTER_NOTEBOOK_MCP_KERNEL_IDLE_TIMEOUT_SECONDS": "0.25"}
@@ -584,9 +592,7 @@ class NotebookExecutionTests(NotebookTestCase):
                 cell = await call_cell(client, "read_cell", self.path, index=0)
                 args = {"path": str(self.path), "index": 0, "content_hash": cell.content_hash}
                 await client.call_tool("execute_cell", args)
-                await asyncio.sleep(0.5)
-                stopped = await client.call_tool("stop_kernel", {"path": str(self.path)})
-                self.assertEqual(stopped.structured_content, {"stopped": False})
+                await self._wait_for_kernel_exit(client)
                 restarted = await client.call_tool("execute_cell", args)
                 assert restarted.structured_content is not None
                 self.assertIs(restarted.structured_content["fresh_kernel"], True)
@@ -608,12 +614,7 @@ class NotebookExecutionTests(NotebookTestCase):
                     "    pass"
                 ))
                 await client.call_tool("execute_cell", {**path_arg, "index": 0, "content_hash": setup.content_hash})
-                async with asyncio.timeout(10):
-                    while True:
-                        status = await client.call_tool("kernel_status", path_arg)
-                        if status.structured_content == {"alive": False, "busy": None}:
-                            break
-                        await asyncio.sleep(0.05)
+                await self._wait_for_kernel_exit(client)
 
                 result = await client.call_tool("execute_cell", {
                     **path_arg, "cell_id": slow.cell_id, "content_hash": slow.content_hash, "timeout": 1,

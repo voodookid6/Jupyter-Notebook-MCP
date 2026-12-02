@@ -46,6 +46,7 @@ pages. If the hash is stale, restart at offset zero.
 
 To retrieve an alternate representation found by `search_cells`, call
 `read_cell_output` with the match's `output_index` and the exact `mime_type`.
+Search line numbers are relative to the matched representation.
 `text_mime_types` lists the available choices if you need to look them up.
 Explicit retrieval supports `text/*` and JSON representations, including `+json`
 types such as `application/vnd.plotly.v1+json`. JSON is formatted as text. Use

@@ -43,13 +43,18 @@ hash is stale, reread the cell before retrying. edit_cell replaces the full sour
 Use execute_cell for one code cell or execute_cells to run a batch in order. A
 kernel starts on demand and is reused for that notebook, so variables and imports
 persist while it is alive. fresh_kernel signals a new session, so rerun any
-prerequisite cells if needed. Use kernel_status to inspect an existing kernel,
+prerequisite cells if needed. Execution timeouts attempt to interrupt the kernel.
+Check kernel_reset in the timeout response. If true, the kernel was stopped and
+its variables and imports were lost. Use kernel_status to inspect an existing kernel,
 interrupt_kernel to interrupt running code, or stop_kernel to wait for execution
 to finish and discard the kernel and its state.
 
 Execution saves outputs and returns bounded previews. Use output_indices to
-select a saved output, read_cell_output to page through its text, and
-read_cell_image only when you explicitly need the image itself."""
+select a saved output and read_cell_output to page through its text. If
+outputs_filtered is true or an output index is missing from the preview,
+read_cell_output can inspect that saved output and list its text_mime_types.
+For search matches with a mime_type, pass it to read_cell_output along with
+output_index. Use read_cell_image only when you explicitly need the image itself."""
 
 _READ_ONLY = ToolAnnotations(read_only_hint=True, destructive_hint=False, idempotent_hint=True, open_world_hint=False)
 _CREATE = ToolAnnotations(read_only_hint=False, destructive_hint=False, idempotent_hint=True, open_world_hint=False)

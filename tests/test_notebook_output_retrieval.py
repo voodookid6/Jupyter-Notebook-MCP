@@ -147,9 +147,10 @@ class NotebookOutputRetrievalTests(NotebookTestCase):
             assert search.structured_content is not None
             [match] = search.structured_content["matches"]
             self.assertEqual(match["output_index"], 1)
+            self.assertEqual(match["mime_type"], mime_type)
             result = await client.call_tool("read_cell_output", {
                 "path": str(self.path), "cell_id": match["cell_id"], "output_index": match["output_index"],
-                "mime_type": mime_type,
+                "mime_type": match["mime_type"],
             })
             assert result.structured_content is not None
             data = result.structured_content["output"]["data"]

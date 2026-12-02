@@ -96,7 +96,7 @@ class NotebookFileToolTests(NotebookTestCase):
             args = {"path": str(self.path), "query": "a.b"}
             source_match = {
                 "index": 0, "cell_id": "existing", "line_number": 2, "line": "A.B in source",
-                "output_index": None, "line_truncated": False,
+                "output_index": None, "line_truncated": False, "mime_type": None,
             }
             heading_match = {
                 **source_match, "index": 1, "cell_id": markdown.cell_id, "line_number": 1, "line": "## a.b",
@@ -110,7 +110,7 @@ class NotebookFileToolTests(NotebookTestCase):
                 "matches": [
                     source_match,
                     {**source_match, "output_index": 0, "line_number": 1, "line": "a.b in stream"},
-                    {**source_match, "output_index": 1, "line_number": 2, "line": "a.b in display"},
+                    {**source_match, "output_index": 1, "line_number": 2, "line": "a.b in display", "mime_type": "text/plain"},
                     {**source_match, "output_index": 2, "line_number": 1, "line": "ValueError: bad a.b value"},
                     {**source_match, "output_index": 2, "line_number": 3, "line": "a.b in traceback"},
                     heading_match,
@@ -461,7 +461,7 @@ class NotebookFileToolTests(NotebookTestCase):
             self.assertNotEqual(restarted.structured_content["output_hash"], output_hash)
 
     async def test_searchable_mime_payloads_can_be_paged_explicitly(self) -> None:
-        html = "<p>HTML needle</p>" + "é\n" * DEFAULT_MAX_OUTPUT_CHARS
+        html = "<p>HTML needle</p>\n<p>Another HTML needle</p>" + "é\n" * DEFAULT_MAX_OUTPUT_CHARS
         payload = {"message": "JSON needle", "values": [1, 2]}
         mime_types = ["text/html", "application/json", "application/vnd.example+json", "model/gltf+json"]
         notebook = json.loads(self.path.read_bytes())
@@ -476,10 +476,20 @@ class NotebookFileToolTests(NotebookTestCase):
         self.path.write_text(json.dumps(notebook), encoding="utf-8")
         async with Client(mcp) as client:
             path = str(self.path)
-            result = await client.call_tool("search_cells", {"path": path, "query": "needle", "search_outputs": True})
+            search_args = {"path": path, "query": "needle", "search_outputs": True}
+            result = await client.call_tool("search_cells", search_args)
             assert result.structured_content is not None
             matches = result.structured_content["matches"]
-            self.assertEqual([match["output_index"] for match in matches], [1] * len(mime_types))
+            self.assertEqual([match["output_index"] for match in matches], [1] * (len(mime_types) + 1))
+            self.assertEqual([match["mime_type"] for match in matches], [mime_types[0], *mime_types])
+            self.assertEqual([match["line_number"] for match in matches], [1, 2, 2, 2, 2])
+            offset = 0
+            for expected in matches:
+                page = await client.call_tool("search_cells", {**search_args, "limit": 1, "offset": offset})
+                assert page.structured_content is not None
+                self.assertEqual(page.structured_content["matches"], [expected])
+                offset = page.structured_content["next_offset"]
+            self.assertIsNone(offset)
             args = {"path": path, "cell_id": matches[0]["cell_id"], "output_index": matches[0]["output_index"]}
 
             default = await client.call_tool("read_cell_output", args)

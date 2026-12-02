@@ -23,7 +23,10 @@ class NotebookStdioTests(NotebookTestCase):
         async with Client(transport) as client:
             instructions = client.instructions
             assert instructions is not None
-            for term in ("notebook_overview", "search_cells", "read_cells", "content_hash", "edit_cell", "fresh_kernel"):
+            for term in (
+                "notebook_overview", "search_cells", "read_cells", "content_hash", "edit_cell", "fresh_kernel",
+                "outputs_filtered", "text_mime_types", "kernel_reset",
+            ):
                 self.assertIn(term, instructions)
 
             tools = await client.list_tools()

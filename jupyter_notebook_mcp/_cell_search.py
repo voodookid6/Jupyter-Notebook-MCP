@@ -38,10 +38,13 @@ _MAX_SEARCH_CHECKPOINTS = 128
 class CellSearchMatch:
     index: int = field(metadata={"description": "Zero-based cell position in the notebook."})
     cell_id: str
-    line_number: int = field(metadata={"description": "One-based line number within the cell source or output text."})
+    line_number: int = field(metadata={"description": "One-based line number within the source or matched output representation."})
     line: str
     output_index: int | None = field(metadata={"description": "Original zero-based output position, or null for a source match."})
     line_truncated: bool = field(metadata={"description": "True if the returned line was clipped around the match."})
+    mime_type: str | None = field(
+        default=None, metadata={"description": "Exact MIME type to pass to read_cell_output. Null for source, stream, and error matches."},
+    )
 
 
 @dataclass(frozen=True)
@@ -83,7 +86,9 @@ async def search_cells(
     The search holds the notebook lock. The worker times out after five seconds.
 
     Results follow notebook order, with source before outputs. Line numbers start at 1.
-    `output_index` is null for source matches. Long lines are clipped around the match.
+    `output_index` is null for source matches. For a MIME representation match,
+    pass its `output_index` and `mime_type` to `read_cell_output`. Long lines are
+    clipped around the match.
     Pass `next_offset` as `offset` with the same query and filters to continue.
     Restart at offset 0 if the notebook changed or the continuation expired.
 
@@ -187,25 +192,32 @@ async def _run_search(request: bytes) -> dict[str, Any]:
         raise RuntimeError(f"Notebook search worker returned an invalid response{detail}") from error
 
 
-def _output_search_text(output: NotebookNode) -> str:
+def _output_search_text(output: NotebookNode, start_mime_type: str | None) -> Iterator[tuple[str | None, str]]:
     if output["output_type"] == "stream":
-        return cast(str, output["text"])
-    if output["output_type"] == "error":
-        return error_output_text(output)
-
-    data = cast(dict[str, object], output.get("data", {}))
-    return "\n".join(textual_output_mime(mime_type, data[mime_type]) for mime_type in textual_output_mime_types(data))
+        yield None, cast(str, output["text"])
+    elif output["output_type"] == "error":
+        yield None, error_output_text(output)
+    else:
+        data = cast(dict[str, object], output.get("data", {}))
+        mime_types = textual_output_mime_types(data)
+        if start_mime_type is not None:
+            mime_types = mime_types[mime_types.index(start_mime_type):]
+        for mime_type in mime_types:
+            yield mime_type, textual_output_mime(mime_type, data[mime_type])
 
 
 def _cell_search_text(
-    cell: NotebookNode, search_outputs: bool, start_output: int | None,
-) -> Iterator[tuple[int | None, str]]:
+    cell: NotebookNode, search_outputs: bool, checkpoint: CellSearchMatch | None,
+) -> Iterator[tuple[int | None, str | None, str]]:
+    start_output = checkpoint.output_index if checkpoint is not None else None
     if start_output is None:
-        yield None, cast(str, cell["source"])
+        yield None, None, cast(str, cell["source"])
     if search_outputs:
         outputs = cast(list[NotebookNode], cell.get("outputs", []))
         for output_index in range(start_output or 0, len(outputs)):
-            yield output_index, _output_search_text(outputs[output_index])
+            start_mime_type = checkpoint.mime_type if checkpoint is not None and output_index == start_output else None
+            for mime_type, text in _output_search_text(outputs[output_index], start_mime_type):
+                yield output_index, mime_type, text
 
 
 async def _search_saved_notebook(
@@ -237,9 +249,10 @@ async def _search_saved_notebook(
             cell = cells[index]
             cell_id = cast(str, cell["id"])
             checkpoint = resume if resume is not None and index == resume.index else None
-            start_output = checkpoint.output_index if checkpoint is not None else None
-            for output_index, text in _cell_search_text(cell, search_outputs, start_output):
-                skipped_lines = checkpoint.line_number if checkpoint is not None and output_index == start_output else 0
+            for output_index, mime_type, text in _cell_search_text(cell, search_outputs, checkpoint):
+                skipped_lines = 0
+                if checkpoint is not None and (output_index, mime_type) == (checkpoint.output_index, checkpoint.mime_type):
+                    skipped_lines = checkpoint.line_number
                 lines = islice(text.splitlines(), skipped_lines, None)
                 for line_number, line in enumerate(lines, start=skipped_lines + 1):
                     hit = pattern.search(line)
@@ -250,7 +263,7 @@ async def _search_saved_notebook(
                         context = max(0, (_MAX_SEARCH_LINE_LENGTH - len(hit[0])) // 2)
                         start = min(max(0, hit.start() - context), len(line) - _MAX_SEARCH_LINE_LENGTH)
                         line = line[start:start + _MAX_SEARCH_LINE_LENGTH]
-                    match = CellSearchMatch(index, cell_id, line_number, line, output_index, line_truncated)
+                    match = CellSearchMatch(index, cell_id, line_number, line, output_index, line_truncated, mime_type)
                     if len(matches) == limit:
                         # The lookahead match is already known and starts the next page.
                         return CellSearchResult(matches, truncated=True, next_offset=offset + len(matches)), match

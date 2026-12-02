@@ -62,6 +62,13 @@ class NotebookStdioTests(NotebookTestCase):
             for name in ("execute_cell", "execute_cells"):
                 self.assertNotIn("python_executable", tools_by_name[name].input_schema["properties"])
                 self.assertNotIn("kernel_name", tools_by_name[name].input_schema["properties"])
+            selection_fields = tools_by_name["set_kernel_spec"].input_schema["properties"]
+            self.assertIn("ipykernel_launcher", selection_fields["python_executable"]["description"])
+            overview_schema = tools_by_name["notebook_overview"].output_schema
+            assert overview_schema is not None
+            headings_description = overview_schema["properties"]["headings"]["description"]
+            self.assertIn("At most one entry per Markdown cell", headings_description)
+            self.assertIn("first top-level heading", headings_description)
             read_schema = tools_by_name["read_cells"].output_schema
             assert read_schema is not None
             read_fields = read_schema["properties"]["result"]["items"]["properties"]
@@ -69,7 +76,12 @@ class NotebookStdioTests(NotebookTestCase):
 
             execution_schema = tools_by_name["execute_cells"].output_schema
             assert execution_schema is not None
-            execution_fields = execution_schema["properties"]["result"]["items"]["properties"]
+            execution_result = execution_schema["properties"]["result"]
+            self.assertIn("One cell result per processed target", execution_result["description"])
+            self.assertIn("multiple entries in `outputs`", execution_result["description"])
+            self.assertIn("all later targets are omitted", execution_result["description"])
+            execution_fields = execution_result["items"]["properties"]
+            self.assertIn("May contain multiple", execution_fields["outputs"]["description"])
             self.assertIn("first result", execution_fields["fresh_kernel"]["description"])
             self.assertIn("saved outputs", execution_fields["skipped"]["description"])
 
@@ -111,6 +123,24 @@ class NotebookStdioTests(NotebookTestCase):
             self.assertEqual(stopped.structured_content, {"stopped": True})
             status = await client.call_tool("kernel_status", {"path": str(self.path)})
             self.assertEqual(status.structured_content, {"alive": False, "busy": None})
+
+    async def test_execution_timeout_returns_structured_details_over_stdio(self) -> None:
+        write_notebook(self.path, source="import time\nprint('partial', flush=True)\nwhile True:\n    time.sleep(0.05)")
+        transport = StdioTransport(sys.executable, ["-m", "jupyter_notebook_mcp"], keep_alive=False)
+        async with Client(transport) as client:
+            cell = await call_cell(client, "read_cell", self.path, index=0)
+            await client.call_tool("set_kernel_spec", {"path": str(self.path), "python_executable": sys.executable})
+            result = await client.call_tool("execute_cell", {
+                "path": str(self.path), "cell_id": cell.cell_id, "content_hash": cell.content_hash, "timeout": 2,
+            }, timeout=15, raise_on_error=False)
+
+            self.assertTrue(result.is_error)
+            details = result.structured_content
+            assert details is not None
+            self.assertEqual(details["error"], "execution_timeout")
+            self.assertEqual(details["cell_id"], cell.cell_id)
+            self.assertIsInstance(details["kernel_reset"], bool)
+            self.assertEqual(details["outputs"][0]["text"], "partial\n")
 
     async def test_unexpected_kernel_exit_reports_bounded_runtime_stderr(self) -> None:
         # Keep file descriptor 2 attached to the process stderr pipe during execution.

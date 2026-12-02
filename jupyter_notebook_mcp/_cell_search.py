@@ -83,14 +83,7 @@ async def search_cells(
 ) -> CellSearchResult:
     """Find matching lines in cell sources and optionally saved outputs.
 
-    The search holds the notebook lock. The worker times out after five seconds.
-
-    Results follow notebook order, with source before outputs. Line numbers start at 1.
-    `output_index` is null for source matches. For a MIME representation match,
-    pass its `output_index` and `mime_type` to `read_cell_output`. Long lines are
-    clipped around the match.
-    Pass `next_offset` as `offset` with the same query and filters to continue.
-    Restart at offset 0 if the notebook changed or the continuation expired.
+    Resume with `next_offset` and the same query and filters. Restart at offset 0 if the continuation expires.
 
     Args:
         query: Nonempty literal text or Python regular expression.

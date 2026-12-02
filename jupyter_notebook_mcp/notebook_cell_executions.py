@@ -1,7 +1,6 @@
 from collections.abc import AsyncGenerator, AsyncIterator
 from contextlib import aclosing
 from dataclasses import asdict, dataclass, field
-from json import dumps
 from pathlib import Path
 from typing import Any, cast
 
@@ -25,20 +24,21 @@ from ._notebook_store import (
 _DEFAULT_TIMEOUT_SECONDS = 60
 
 
-class _TimeoutToolError(ToolError):
-    def __init__(self, message: str, preview: str) -> None:
+class ExecutionTimeoutError(ToolError):
+    def __init__(self, message: str, details: dict[str, Any]) -> None:
         super().__init__(message)
-        self._preview = preview
+        self.details = details
 
     def __str__(self) -> str:
         # Saving happens on context exit, after the timeout error is raised.
-        summary = "\n".join((super().__str__(), *getattr(self, "__notes__", ())))
-        return f"{summary}\nPartial output preview:\n{self._preview}"
+        return "\n".join((super().__str__(), *getattr(self, "__notes__", ())))
 
 
 @dataclass(frozen=True)
 class ExecutedCell(CellReference):
-    outputs: list[dict[str, Any]] = field(metadata={"description": "Bounded preview of text, errors, and image descriptors."})
+    outputs: list[dict[str, Any]] = field(metadata={
+        "description": "Bounded preview of the cell's saved outputs. May contain multiple text, error, or image descriptor entries.",
+    })
     outputs_truncated: bool = field(
         metadata={"description": "True if the preview budget clipped or omitted an output."},
     )
@@ -75,14 +75,10 @@ class InterruptedKernel:
 async def set_kernel_spec(
     ctx: Context, path: str, *, python_executable: str | None = None, kernel_name: str | None = None,
 ) -> KernelSelection:
-    """Select the kernel for a notebook path without starting it.
-
-    Provide exactly one selection. It applies to future executions in this MCP
-    server process and survives kernel stops. Stop a live kernel before changing
-    its selection.
+    """Select the kernel for future executions. Provide exactly one option. Stop a live kernel before changing its selection.
 
     Args:
-        python_executable: Absolute path to a Python executable with ipykernel on the server.
+        python_executable: Absolute path to a Python interpreter on the server that can import ipykernel_launcher, provided by ipykernel.
         kernel_name: Name of a Jupyter kernelspec registered on the server.
     """
     pool = cast(KernelPool, ctx.lifespan_context["kernels"])
@@ -102,11 +98,7 @@ async def execute_cell(
     *,
     timeout: int = _DEFAULT_TIMEOUT_SECONDS,
 ) -> ExecutedCell:
-    """Run one code cell on the notebook's kernel, save its outputs, and return a preview.
-    Provide exactly one selector. `fresh_kernel` signals startup, `skipped` signals
-    that the cell did not run, and `failed` signals a kernel-reported error.
-    A timeout interrupts the kernel and reports `fresh_kernel` and a bounded output preview.
-    If the interrupt also times out, the server stops the kernel and reports the lost state.
+    """Run one code cell, save its outputs, and return a preview. Provide exactly one selector.
 
     Args:
         content_hash: Current source hash.
@@ -127,13 +119,7 @@ async def execute_cells(
     timeout: int = _DEFAULT_TIMEOUT_SECONDS,
     continue_on_error: bool = False,
 ) -> AsyncIterator[ExecutedCell]:
-    """Run code cells in request order on one kernel. Validate all targets first and
-    save once, including outputs collected before a failure. A timeout ends the
-    batch and interrupts the kernel. If the interrupt also times out, the server
-    stops the kernel and reports the lost state. The error includes the timed-out
-    cell's bounded output preview and whether the call started the kernel (`fresh_kernel`).
-    Among returned cell results, only the first can set `fresh_kernel` to true.
-    Progress counts processed targets, including skipped cells and cell errors.
+    """Validate all targets, run them in order on one kernel, and save outputs once. A timeout ends the batch.
 
     Args:
         targets: Nonempty list of distinct code cells, each with one selector and its current source hash.
@@ -214,22 +200,18 @@ async def _execute_cells(
                     kernel_reset = True
                     recovery = "The interrupt timed out. The kernel was stopped and its in-memory state was lost."
             details = {
+                "error": "execution_timeout",
                 "index": index,
                 "cell_id": cell["id"],
                 "fresh_kernel": started,
                 "kernel_reset": kernel_reset,
                 **asdict(cell_output_preview(cell)),
             }
-            encoded = dumps(details, ensure_ascii=False, separators=(",", ":"))
-            raise _TimeoutToolError(f"{error}\n{recovery}", encoded) from error
+            raise ExecutionTimeoutError(f"{error}\n{recovery}", details) from error
 
 
 async def kernel_status(ctx: Context, path: str) -> KernelStatus:
-    """Check whether the notebook's managed kernel is alive without starting it.
-
-    `busy` tracks this server's cell execution. It is null when there is no live
-    kernel or while a live kernel is starting or stopping.
-    """
+    """Check the notebook's kernel liveness and execution status without starting it."""
     notebook_path = await run_sync(Path(path).resolve)
     validate_notebook_path(notebook_path)
     pool = cast(KernelPool, ctx.lifespan_context["kernels"])
@@ -237,11 +219,7 @@ async def kernel_status(ctx: Context, path: str) -> KernelStatus:
 
 
 async def stop_kernel(ctx: Context, path: str) -> StoppedKernel:
-    """Wait for ongoing execution to finish, then stop the kernel and discard its state.
-
-    Use `interrupt_kernel` to interrupt running code. The next execution after
-    a stop starts a fresh kernel.
-    """
+    """Wait for ongoing execution to finish, then stop the kernel and discard its state."""
     notebook_path = await run_sync(Path(path).resolve)
     validate_notebook_path(notebook_path)
     pool = cast(KernelPool, ctx.lifespan_context["kernels"])

@@ -748,10 +748,16 @@ class NotebookFileToolTests(NotebookTestCase):
             self.assertEqual(saved.cell["source"], "print(2)\nprint(3)")
             self.assertEqual(saved.content_hash, edited.content_hash)
             self.assertNotEqual(edited.content_hash, original.content_hash)
-            assert edited.diff
-            self.assertIn("-print(1)", edited.diff)
-            self.assertIn("+print(2)", edited.diff)
-            self.assertIn("+print(3)", edited.diff)
+            self.assertEqual(edited.diff, (
+                f"--- cell/{edited.cell_id}\n"
+                f"+++ cell/{edited.cell_id}\n"
+                "@@ -1 +1,2 @@\n"
+                "-print(1)\n"
+                "\\ No newline at end of file\n"
+                "+print(2)\n"
+                "+print(3)\n"
+                "\\ No newline at end of file\n"
+            ))
 
     async def test_move_cell_returns_old_and_new_index(self) -> None:
         async with Client(mcp) as client:

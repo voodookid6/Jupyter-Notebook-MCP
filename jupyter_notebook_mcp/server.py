@@ -3,13 +3,15 @@ from json import dumps
 
 from fastmcp import FastMCP
 from fastmcp.resources import ResourceSecurity
-from fastmcp.tools import Tool
-from mcp.types import ToolAnnotations
+from fastmcp.server.middleware import CallNext, Middleware, MiddlewareContext
+from fastmcp.tools import Tool, ToolResult
+from mcp.types import CallToolRequestParams, ToolAnnotations
 
 from ._cell_search import search_cells
 from ._kernel_pool import kernel_lifespan
 from ._notebook_store import CELL_URI_TEMPLATE
 from .notebook_cell_executions import (
+    ExecutionTimeoutError,
     execute_cell,
     execute_cells,
     interrupt_kernel,
@@ -46,10 +48,10 @@ registered kernelspec if needed. The selection applies to future execution
 without starting a kernel. Use execute_cell for one code cell or execute_cells
 to run a batch in order. A kernel starts on demand and is reused for that notebook,
 so variables and imports persist while it is alive. fresh_kernel signals a new
-session, so rerun any
-prerequisite cells if needed. Execution timeouts attempt to interrupt the kernel.
-Check kernel_reset in the timeout response. If true, the kernel was stopped and
-its variables and imports were lost. Use kernel_status to inspect an existing kernel,
+session, so rerun prerequisite cells if needed. Execution timeouts attempt to
+interrupt the kernel and return a tool error with structured details and a
+partial output preview. If kernel_reset is true, the kernel was stopped and its
+variables and imports were lost. Use kernel_status to inspect an existing kernel,
 interrupt_kernel to interrupt running code, or stop_kernel to wait for execution
 to finish and discard the kernel and its state.
 
@@ -60,6 +62,19 @@ read_cell_output can inspect that saved output and list its text_mime_types.
 For search matches with a mime_type, pass it to read_cell_output along with
 output_index. Use read_cell_image only when you explicitly need the image itself."""
 
+
+class _ExecutionTimeoutMiddleware(Middleware):
+    async def on_call_tool(
+        self,
+        context: MiddlewareContext[CallToolRequestParams],
+        call_next: CallNext[CallToolRequestParams, ToolResult],
+    ) -> ToolResult:
+        try:
+            return await call_next(context)
+        except ExecutionTimeoutError as error:
+            return ToolResult(content=str(error), structured_content=error.details, is_error=True)
+
+
 _READ_ONLY = ToolAnnotations(read_only_hint=True, destructive_hint=False, idempotent_hint=True, open_world_hint=False)
 _CREATE = ToolAnnotations(read_only_hint=False, destructive_hint=False, idempotent_hint=True, open_world_hint=False)
 _ADD = ToolAnnotations(read_only_hint=False, destructive_hint=False, idempotent_hint=False, open_world_hint=False)
@@ -69,7 +84,9 @@ _IDEMPOTENT_DESTRUCTIVE = ToolAnnotations(
 _DESTRUCTIVE = ToolAnnotations(read_only_hint=False, destructive_hint=True, idempotent_hint=False, open_world_hint=False)
 _EXECUTE = ToolAnnotations(read_only_hint=False, destructive_hint=True, idempotent_hint=False, open_world_hint=True)
 
-mcp = FastMCP("jupyter-notebook", instructions=_INSTRUCTIONS, lifespan=kernel_lifespan)
+mcp = FastMCP(
+    "jupyter-notebook", instructions=_INSTRUCTIONS, lifespan=kernel_lifespan, middleware=[_ExecutionTimeoutMiddleware()],
+)
 mcp.tool(create_notebook, annotations=_CREATE)
 mcp.tool(notebook_overview, annotations=_READ_ONLY)
 mcp.tool(read_cell, annotations=_READ_ONLY)
@@ -90,7 +107,17 @@ assert executed_cell_schema is not None
 # FastMCP consumes the generator into a list. Wrap it in an MCP structured result.
 mcp.tool(execute_cells, annotations=_EXECUTE, output_schema={
     "type": "object",
-    "properties": {"result": {"type": "array", "items": executed_cell_schema}},
+    "properties": {
+        "result": {
+            "type": "array",
+            "items": executed_cell_schema,
+            "description": (
+                "One cell result per processed target, in request order. "
+                "Each cell result can contain multiple entries in `outputs`. "
+                "If execution stops on a cell error, all later targets are omitted."
+            ),
+        },
+    },
     "required": ["result"],
     "x-fastmcp-wrap-result": True,
 })

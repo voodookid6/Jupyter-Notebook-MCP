@@ -123,8 +123,11 @@ separate five-second timeout for IOPub output. Either timeout ends the batch
 and interrupts that notebook's kernel. The server gives the interrupted cell
 five seconds to reach idle. If recovery times out, the server stops that kernel
 and reports the loss of in-memory state as `kernel_reset: true`. A later
-execution can start a fresh kernel. The timeout error includes the duration,
-cell identity, `fresh_kernel`, recovery status, and a bounded output preview.
+execution can start a fresh kernel. Both execution tools return an MCP error
+with `isError: true` on timeout. Read `structuredContent` for
+`error: "execution_timeout"`, the cell index and ID, `fresh_kernel`,
+`kernel_reset`, and the bounded output preview. The text message reports the
+duration, kernel recovery status, and any notebook save failure.
 The notebook saves the collected outputs, including outputs from earlier cells.
 `fresh_kernel` is true when a call starts a kernel. For `execute_cells`, that flag
 appears on the first result only. `skipped` is true for blank code cells and code cells
@@ -136,10 +139,16 @@ failed, or was skipped. The total is the number of requested targets, so a batch
 that ends early may report fewer updates.
 
 Call `set_kernel_spec` once per notebook path to select the kernel for future
-executions. Pass either `python_executable`, an absolute path to Python with
-`ipykernel` on the MCP server, or `kernel_name`, the name of a registered
+executions. Pass either `python_executable`, an absolute path to a Python
+interpreter on the MCP server, or `kernel_name`, the name of a registered
 Jupyter kernelspec. The selection lives in the MCP server process and survives
 kernel stops. Use `stop_kernel` before changing the selection for a live kernel.
+
+An interpreter supplied via `python_executable` or
+`JUPYTER_NOTEBOOK_MCP_PYTHON_EXECUTABLE` must be able to import
+`ipykernel_launcher`, which the `ipykernel` package provides. The server
+starts the kernel by running that interpreter with `-m ipykernel_launcher`.
+
 Without an explicit selection, execution uses
 `JUPYTER_NOTEBOOK_MCP_PYTHON_EXECUTABLE` when set. Otherwise it uses the
 notebook's registered kernelspec if it has an absolute executable outside the

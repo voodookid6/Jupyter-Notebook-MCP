@@ -275,8 +275,10 @@ class NotebookExecutionTests(NotebookTestCase):
                     self.assertIn("Cell execution timed out after 1 s.", error.text)
                     self.assertNotIn("source-only-", error.text)
                     self.assertNotIn("while True", error.text)
-                    self.assertLessEqual(len(error.text), DEFAULT_MAX_OUTPUT_CHARS + 512)
-                    preview = json.loads(error.text.rsplit("\nPartial output preview:\n", 1)[1])
+                    preview = timed_out.structured_content
+                    assert preview is not None
+                    self.assertEqual(preview["error"], "execution_timeout")
+                    self.assertLessEqual(len(json.dumps(preview["outputs"], separators=(",", ":"))), DEFAULT_MAX_OUTPUT_CHARS)
                     self.assertEqual((preview["index"], preview["cell_id"]), (0, slow.cell_id))
                     self.assertIs(preview["kernel_reset"], False)
                     self.assertEqual(preview["output_count"], 2)
@@ -329,7 +331,8 @@ class NotebookExecutionTests(NotebookTestCase):
             assert isinstance(error, TextContent)
             self.assertIn("Cell execution timed out after 1 s.", error.text)
             self.assertIn("Could not save notebook: disk is full", error.text)
-            preview = json.loads(error.text.rsplit("\nPartial output preview:\n", 1)[1])
+            preview = result.structured_content
+            assert preview is not None
             self.assertEqual(preview["cell_id"], cell.cell_id)
             self.assertIs(preview["kernel_reset"], False)
             self.assertEqual(preview["outputs"], [{"output_type": "stream", "name": "stdout", "text": "partial output\n"}])
@@ -371,9 +374,8 @@ class NotebookExecutionTests(NotebookTestCase):
                 result = timed_out.result()
 
             self.assertTrue(result.is_error)
-            [error] = result.content
-            assert isinstance(error, TextContent)
-            preview = json.loads(error.text.rsplit("\nPartial output preview:\n", 1)[1])
+            preview = result.structured_content
+            assert preview is not None
             self.assertIs(preview["kernel_reset"], True)
             unaffected = await client.call_tool("execute_cell", other_args)
             assert unaffected.structured_content is not None
@@ -389,9 +391,8 @@ class NotebookExecutionTests(NotebookTestCase):
                 **path_arg, "index": 0, "content_hash": cell.content_hash, "timeout": 1,
             }, raise_on_error=False)
             self.assertTrue(timed_out.is_error)
-            [error] = timed_out.content
-            assert isinstance(error, TextContent)
-            preview = json.loads(error.text.rsplit("\nPartial output preview:\n", 1)[1])
+            preview = timed_out.structured_content
+            assert preview is not None
             self.assertIs(preview["kernel_reset"], False)
             self.assertEqual(preview["outputs"][0]["ename"], "KeyboardInterrupt")
             saved = await call_cell(client, "read_cell", self.path, index=0, include_outputs=True)
@@ -456,7 +457,8 @@ class NotebookExecutionTests(NotebookTestCase):
             [error] = result.content
             assert isinstance(error, TextContent)
             self.assertIn("Timeout waiting for IOPub output", error.text)
-            preview = json.loads(error.text.rsplit("\nPartial output preview:\n", 1)[1])
+            preview = result.structured_content
+            assert preview is not None
             self.assertIs(preview["kernel_reset"], False)
             self.assertEqual([output["text"] for output in preview["outputs"]], ["before the timeout\n", "after the timeout\n"])
             saved = await call_cell(client, "read_cell", self.path, index=0, include_outputs=True)
@@ -502,7 +504,8 @@ class NotebookExecutionTests(NotebookTestCase):
                 [error] = result.content
                 assert isinstance(error, TextContent)
                 self.assertIn("in-memory state was lost", error.text)
-                preview = json.loads(error.text.rsplit("\nPartial output preview:\n", 1)[1])
+                preview = result.structured_content
+                assert preview is not None
                 self.assertIs(preview["kernel_reset"], True)
                 saved = await call_cell(client, "read_cell", self.path, index=0, include_outputs=True)
                 self.assertEqual(preview["outputs"], [
@@ -557,7 +560,8 @@ class NotebookExecutionTests(NotebookTestCase):
             self.assertIn("Timeout waiting for IOPub output after 5 s.", error.text)
             self.assertNotIn("sentinel = True", error.text)
             self.assertIn("The kernel was stopped", error.text)
-            preview = json.loads(error.text.rsplit("\nPartial output preview:\n", 1)[1])
+            preview = result.structured_content
+            assert preview is not None
             self.assertEqual((preview["index"], preview["cell_id"]), (0, first.cell_id))
             self.assertIs(preview["kernel_reset"], True)
             self.assertFalse(preview["outputs_truncated"])
@@ -620,9 +624,8 @@ class NotebookExecutionTests(NotebookTestCase):
                     **path_arg, "cell_id": slow.cell_id, "content_hash": slow.content_hash, "timeout": 1,
                 }, raise_on_error=False)
                 self.assertTrue(result.is_error)
-                [error] = result.content
-                assert isinstance(error, TextContent)
-                preview = json.loads(error.text.rsplit("\nPartial output preview:\n", 1)[1])
+                preview = result.structured_content
+                assert preview is not None
                 self.assertIs(preview["fresh_kernel"], True)
                 self.assertIs(preview["kernel_reset"], False)
                 self.assertEqual(preview["outputs"], [{"output_type": "stream", "name": "stdout", "text": "False\n"}])

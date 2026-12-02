@@ -1,6 +1,7 @@
 from base64 import b64decode, b64encode
 from dataclasses import dataclass, field
 from difflib import unified_diff
+from io import StringIO
 from typing import cast
 
 from fastmcp.tools import ToolResult
@@ -51,7 +52,9 @@ class NotebookHeading:
 @dataclass(frozen=True)
 class NotebookOverview:
     cell_count: int
-    headings: list[NotebookHeading]
+    headings: list[NotebookHeading] = field(metadata={
+        "description": "At most one entry per Markdown cell, for its first top-level heading. Entries are in notebook order.",
+    })
     description: str | None = field(metadata={"description": "Full source of cell 0 if it is Markdown, otherwise null."})
 
 
@@ -83,10 +86,7 @@ async def create_notebook(path: str) -> CreatedNotebook:
 
 
 async def notebook_overview(path: str) -> NotebookOverview:
-    """Return the cell count and first top-level heading per Markdown cell in notebook order.
-
-    The description is the full source of cell 0 when it is Markdown.
-    """
+    """Return the cell count and first top-level heading per Markdown cell in notebook order."""
     async with open_cells(path) as (_, cells):
         description = None
         headings: list[NotebookHeading] = []
@@ -120,10 +120,6 @@ async def read_cell(
     max_output_chars: int = DEFAULT_MAX_OUTPUT_CHARS,
 ) -> ReadCellResult:
     """Read a cell's full source and `content_hash`. Provide exactly one selector.
-
-    `output_count` includes all saved outputs. Preview entries map to the
-    original `output_indices`. `outputs_truncated` describes budget clipping,
-    and `outputs_filtered` describes deliberate omissions from the preview.
 
     Args:
         index: Zero-based cell position.
@@ -182,11 +178,7 @@ async def read_cell_output(
 ) -> ReadCellOutput:
     """Page through one saved output. Provide exactly one cell selector.
 
-    Pass `next_offset` as `offset` and reuse `output_hash` to detect changed
-    output between pages. Error pages contain the name,
-    message, and traceback in order. Images yield MIME descriptors. Each call
-    reads the current saved output. `text_mime_types` lists representations that
-    can be requested explicitly. `output` is null when no preview is available.
+    Continue with `next_offset` as `offset` and the previous `output_hash`.
 
     Args:
         output_index: Original zero-based output position.
@@ -292,14 +284,16 @@ async def edit_cell(
         cell = cells[position]
         old_source = cast(str, cell["source"])
         cell["source"] = source
+        filename = f"cell/{cell['id']}"
+        lines = unified_diff(
+            list(StringIO(old_source)),
+            list(StringIO(source)),
+            fromfile=filename,
+            tofile=filename,
+        )
         diff = "".join(
-            unified_diff(
-                old_source.splitlines(keepends=True),
-                source.splitlines(keepends=True),
-                fromfile=f"cell/{cell['id']}",
-                tofile=f"cell/{cell['id']}",
-                lineterm="",
-            )
+            line if line.endswith("\n") else f"{line}\n\\ No newline at end of file\n"
+            for line in lines
         )
         version = cell_version(position, cell)
         return EditedCell(version.index, version.cell_id, version.content_hash, diff)

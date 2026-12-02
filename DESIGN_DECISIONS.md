@@ -22,6 +22,8 @@ The existing locking, validation and save checks are intended to make conflicts 
 
 When an agent chooses to execute or read multiple cells, it knows how many cells it is requesting and the output allowance for each one. The potential output size is therefore predictable from its own request. A per-cell budget also gives each cell a fair opportunity to communicate its result, independently of how much output other cells produce. A shared batch budget could make the information returned for one cell depend on unrelated cells in the same request.
 
+Previews preserve original output indices so an agent can retrieve richer text or an image explicitly without expanding every preview. Read, mutation and execution results use separate shapes so edits and execution avoid echoing full source the agent already has.
+
 ### Notebook navigation
 
 The overview and search tools provide complementary ways to discover notebook content: headings convey the author's structure, while search locates specific code or text. A short preview of each cell would not necessarily convey its purpose; imports, comments or setup statements can occupy the first few lines without describing what the cell actually does. Such previews would consume context without reliably improving the agent's understanding.
@@ -38,7 +40,7 @@ For small, focused cells, supplying the complete replacement source is a straigh
 
 ### Implicit kernel startup
 
-Execution is what requires a kernel, so starting one is naturally part of executing a cell. A separate startup tool would add a lifecycle step the agent normally does not need to manage. A read-only `kernel_status` tool can still be useful for inspecting existing runtime state without creating a kernel or changing that workflow.
+Execution is what requires a kernel, so starting one is naturally part of executing a cell. A separate startup tool would add a lifecycle step the agent normally does not need to manage. The read-only `kernel_status` tool lets the agent inspect existing runtime state without changing that workflow.
 
 ### Fresh kernel notification
 
@@ -50,7 +52,7 @@ An interrupt is a request sent to a kernel, not a guarantee that a particular co
 
 ### Per-cell execution timeout
 
-Each cell is an independent execution unit and receives its own timeout. An agent requesting a batch of cells can therefore anticipate the timeout allowance for each cell, rather than having later cells inherit whatever time remains from earlier ones. Whether partial batch results reach the agent when a later cell times out is a separate implementation question.
+Each cell is an independent execution unit and receives its own timeout. An agent requesting a batch of cells can therefore anticipate the timeout allowance for each cell, rather than having later cells inherit whatever time remains from earlier ones. A timeout returns a tool error. Outputs collected before the timeout are saved to the notebook so the agent can read them back.
 
 ### Widget support
 
@@ -64,11 +66,13 @@ The project focuses on working with notebooks and their kernels rather than prov
 
 ### Notebook loading and saving
 
-Loading notebooks from disk and saving them through atomic replacement keeps the persistence model relatively simple and avoids maintaining a second cached representation that must stay synchronized with external editors. Incremental persistence, caching, dirty tracking and changes to legacy cell-ID generation are not current priorities. Their value depends on whether the existing approach presents a meaningful problem in actual use.
+Loading notebooks from disk and saving them through atomic replacement keeps the persistence model relatively simple and avoids maintaining a second cached representation that must stay synchronized with external editors. Incremental persistence, whole-notebook caching, dirty tracking and changes to legacy cell-ID generation are not current priorities. Their value depends on whether the existing approach presents a meaningful problem in actual use.
 
 ### Search process isolation
 
 Running regex searches in an isolated subprocess makes it possible to terminate a problematic search without compromising the server's responsiveness. Starting a process for each search has a cost, particularly on Windows, but isolation is currently more valuable than speculative latency improvements. A different approach would make sense if measurements showed that startup overhead materially affects the agent's workflow.
+
+Search pagination caches continuation points tied to the saved notebook revision. This lets a later page resume without matching earlier lines again or keeping a full notebook snapshot in memory.
 
 ## Security and deployment
 
@@ -82,11 +86,6 @@ Protocol integrity and reliable execution still matter in a trusted environment.
 
 The design is still evolving. The following improvements are consistent with its current goals:
 
-- Separate read, mutation and execution result types, keeping only the fields relevant to each operation and avoiding redundant source in responses.
-- Support targeted output retrieval, preserve original output indices and expose native MCP image content where appropriate.
-- Provide concise server instructions, tool descriptions and MCP annotations.
-- Add a non-starting kernel status tool, clarify stop behavior and improve bounded startup diagnostics.
-- Support search pagination so agents can retrieve additional matches without repeating earlier results.
 - Consider MIME-aware output search as a lower-priority improvement.
 - Measure actual MCP response duplication and investigate search startup costs if they become meaningful problems.
 

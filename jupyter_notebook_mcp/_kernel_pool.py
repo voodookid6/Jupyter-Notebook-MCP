@@ -2,9 +2,9 @@ import asyncio
 import logging
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from math import isfinite
-from os import getenv
+from os import close, getenv
 from pathlib import Path
 from subprocess import DEVNULL
 from sys import executable
@@ -17,6 +17,7 @@ from nbclient import NotebookClient
 from nbformat import NotebookNode
 
 from ._async_utils import wait_for_task
+from ._kernel_stderr import KernelStderr
 
 _logger = logging.getLogger(__name__)
 _PYTHON_SETTING = "JUPYTER_NOTEBOOK_MCP_PYTHON_EXECUTABLE"
@@ -124,8 +125,16 @@ class _Kernel:
     manager: _KernelManager
     client: _NotebookClient
     executable: Path
+    stderr: KernelStderr
+    busy: bool | None = None
     idle_task: asyncio.Task[None] | None = None
     shutdown_task: asyncio.Task[None] | None = None
+
+
+@dataclass(frozen=True)
+class KernelStatus:
+    alive: bool = field(metadata={"description": "True if the notebook's managed kernel process is alive."})
+    busy: bool | None = field(metadata={"description": "Whether the server is executing cells. Null when unavailable."})
 
 
 class KernelPool:
@@ -158,14 +167,23 @@ class KernelPool:
             requested = _python_path(configured)
         manager, launcher = _make_manager(notebook, requested)
         client = _NotebookClient(notebook, manager)
-        kernel = _Kernel(cast(_KernelManager, manager), client, launcher)
+        stderr = KernelStderr()
+        kernel = _Kernel(cast(_KernelManager, manager), client, launcher, stderr)
         self._kernels[path] = kernel
         try:
-            await client.async_start_new_kernel(cwd=str(path.parent), stdout=DEVNULL, stderr=DEVNULL)
+            writer = await stderr.open()
+            try:
+                await client.async_start_new_kernel(cwd=str(path.parent), stdout=DEVNULL, stderr=writer)
+            finally:
+                close(writer)
             await client.async_start_new_kernel_client()
-        except BaseException:
+        except BaseException as error:
             await self._stop_after_failure(path)
+            diagnostic = stderr.finish_startup()
+            if isinstance(error, Exception) and diagnostic:
+                raise RuntimeError(f"{error}\nKernel startup stderr:\n{diagnostic}") from error
             raise
+        stderr.finish_startup()
         return kernel, True
 
     @asynccontextmanager
@@ -174,6 +192,7 @@ class KernelPool:
     ) -> AsyncGenerator[tuple[_NotebookClient, bool], None]:
         """Provide a live kernel with its idle timer paused while it is in use."""
         kernel, started = await self._get_or_start(path, notebook, python_executable)
+        kernel.busy = True
         try:
             yield kernel.client, started
         except BaseException:
@@ -181,6 +200,15 @@ class KernelPool:
             raise
         else:
             kernel.idle_task = self._idle_tasks.create_task(self._expire(path, kernel))
+        finally:
+            kernel.busy = False
+
+    async def status(self, path: Path) -> KernelStatus:
+        kernel = self._kernels.get(path)
+        if kernel is None or not await kernel.manager.is_alive() or self._kernels.get(path) is not kernel:
+            return KernelStatus(alive=False, busy=None)
+        busy = kernel.busy if kernel.shutdown_task is None else None
+        return KernelStatus(alive=True, busy=busy)
 
     async def _stop_after_failure(self, path: Path) -> None:
         try:
@@ -207,6 +235,7 @@ class KernelPool:
             await kernel.manager.shutdown_kernel(now=True)
         else:
             await kernel.manager.cleanup_resources()
+        await kernel.stderr.close()
         del self._kernels[path]
         self._cancel_idle(kernel)
 

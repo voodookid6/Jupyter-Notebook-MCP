@@ -7,7 +7,7 @@ from anyio.to_thread import run_sync
 from fastmcp import Context
 from nbclient.exceptions import CellExecutionError
 
-from ._kernel_pool import KernelPool
+from ._kernel_pool import KernelPool, KernelStatus
 from ._notebook_store import (
     CellReference,
     CellTarget,
@@ -127,8 +127,24 @@ async def execute_cells(
                     break
 
 
+async def kernel_status(ctx: Context, path: str) -> KernelStatus:
+    """Check whether the notebook's managed kernel is alive without starting it.
+
+    `busy` tracks this server's cell execution. It is null when there is no live
+    kernel or while a live kernel is starting or stopping.
+    """
+    notebook_path = await run_sync(Path(path).resolve)
+    validate_notebook_path(notebook_path)
+    pool = cast(KernelPool, ctx.lifespan_context["kernels"])
+    return await pool.status(notebook_path)
+
+
 async def stop_kernel(ctx: Context, path: str) -> StoppedKernel:
-    """Stop the notebook's kernel and discard its variables and imports. The next execution starts a fresh kernel."""
+    """Wait for ongoing execution to finish, then stop the kernel and discard its state.
+
+    Use `interrupt_kernel` to interrupt running code. The next execution after
+    a stop starts a fresh kernel.
+    """
     notebook_path = await run_sync(Path(path).resolve)
     validate_notebook_path(notebook_path)
     pool = cast(KernelPool, ctx.lifespan_context["kernels"])

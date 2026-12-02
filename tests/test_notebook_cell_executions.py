@@ -560,6 +560,10 @@ class NotebookExecutionTests(NotebookTestCase):
                             self.fail("Cell execution completed before writing the start marker")
                         await asyncio.sleep(0.05)
 
+                status = await asyncio.wait_for(
+                    client.call_tool("kernel_status", {"path": str(self.path)}), timeout=5,
+                )
+                self.assertEqual(status.structured_content, {"alive": True, "busy": True})
                 interrupted = await asyncio.wait_for(
                     client.call_tool("interrupt_kernel", {"path": str(self.path)}),
                     timeout=5,

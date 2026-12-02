@@ -5,7 +5,7 @@ from urllib.parse import quote
 
 from fastmcp import Client
 from fastmcp.client.transports import StdioTransport
-from mcp.types import TextResourceContents
+from mcp.types import TextContent, TextResourceContents
 
 from tests._support import NotebookTestCase, call_cell, write_notebook
 
@@ -33,10 +33,13 @@ class NotebookStdioTests(NotebookTestCase):
                     "search_cells",
                     "add_cell", "edit_cell",
                     "clear_output", "clear_outputs", "move_cell", "remove_cell", "remove_cells", "execute_cell",
-                    "execute_cells", "interrupt_kernel", "stop_kernel",
+                    "execute_cells", "kernel_status", "interrupt_kernel", "stop_kernel",
                 },
             )
-            read_only = {"notebook_overview", "read_cell", "read_cells", "read_cell_image", "read_cell_output", "search_cells"}
+            read_only = {
+                "notebook_overview", "read_cell", "read_cells", "read_cell_image", "read_cell_output", "search_cells",
+                "kernel_status",
+            }
             additive = {"create_notebook", "add_cell"}
             idempotent_writes = {"create_notebook", "edit_cell", "clear_output", "clear_outputs", "stop_kernel"}
             for tool in tools:
@@ -83,6 +86,8 @@ class NotebookStdioTests(NotebookTestCase):
                 self.assertEqual(resource.mime_type, "application/json")
                 self.assertEqual(json.loads(resource.text), asdict(expected))
 
+            status = await client.call_tool("kernel_status", {"path": str(self.path)})
+            self.assertEqual(status.structured_content, {"alive": False, "busy": None})
             cell = await call_cell(client, "read_cell", self.path, index=0)
             executed = await client.call_tool(
                 "execute_cell", {"path": str(self.path), "index": 0, "content_hash": cell.content_hash, "python_executable": sys.executable},
@@ -90,5 +95,38 @@ class NotebookStdioTests(NotebookTestCase):
             assert executed.structured_content is not None
             self.assertIs(executed.structured_content["fresh_kernel"], True)
             self.assertEqual(executed.structured_content["outputs"][0]["text"], "1\n")
+            status = await client.call_tool("kernel_status", {"path": str(self.path)})
+            self.assertEqual(status.structured_content, {"alive": True, "busy": False})
             stopped = await client.call_tool("stop_kernel", {"path": str(self.path)})
             self.assertEqual(stopped.structured_content, {"stopped": True})
+            status = await client.call_tool("kernel_status", {"path": str(self.path)})
+            self.assertEqual(status.structured_content, {"alive": False, "busy": None})
+
+    async def test_kernel_startup_stderr_is_bounded_and_keeps_stdio_responsive(self) -> None:
+        # The kernel's working directory is first on sys.path for python -m.
+        launcher = self.directory / "ipykernel_launcher.py"
+        launcher.write_text(
+            "import sys\n"
+            "print('kernel startup stdout', flush=True)\n"
+            "sys.stderr.write('early stderr\\n' + 'x' * (1024 * 1024) + '\\nstartup failure marker\\n')\n"
+            "sys.stderr.flush()\n"
+            "sys.exit(1)\n",
+            encoding="utf-8",
+        )
+        transport = StdioTransport(sys.executable, ["-m", "jupyter_notebook_mcp"], keep_alive=False)
+        async with Client(transport) as client:
+            cell = await call_cell(client, "read_cell", self.path, index=0)
+            result = await client.call_tool("execute_cell", {
+                "path": str(self.path), "index": 0, "content_hash": cell.content_hash, "python_executable": sys.executable,
+            }, timeout=10, raise_on_error=False)
+            self.assertTrue(result.is_error)
+            [error] = result.content
+            assert isinstance(error, TextContent)
+            self.assertIn("Kernel startup stderr:\n", error.text)
+            stderr = error.text.split("Kernel startup stderr:\n", 1)[1]
+            self.assertIn("startup failure marker", stderr)
+            self.assertNotIn("early stderr", stderr)
+            self.assertNotIn("kernel startup stdout", error.text)
+            self.assertLessEqual(len(stderr.encode("utf-8")), 4096)
+            status = await client.call_tool("kernel_status", {"path": str(self.path)})
+            self.assertEqual(status.structured_content, {"alive": False, "busy": None})

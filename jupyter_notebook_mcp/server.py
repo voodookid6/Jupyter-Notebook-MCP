@@ -13,6 +13,7 @@ from .notebook_cell_executions import (
     execute_cell,
     execute_cells,
     interrupt_kernel,
+    kernel_status,
     stop_kernel,
 )
 from .notebook_file_tools import (
@@ -42,8 +43,9 @@ hash is stale, reread the cell before retrying. edit_cell replaces the full sour
 Use execute_cell for one code cell or execute_cells to run a batch in order. A
 kernel starts on demand and is reused for that notebook, so variables and imports
 persist while it is alive. fresh_kernel signals a new session, so rerun any
-prerequisite cells if needed. Use interrupt_kernel to request an interrupt or
-stop_kernel to discard the kernel and its state.
+prerequisite cells if needed. Use kernel_status to inspect an existing kernel,
+interrupt_kernel to interrupt running code, or stop_kernel to wait for execution
+to finish and discard the kernel and its state.
 
 Execution saves outputs and returns bounded previews. Use output_indices to
 select a saved output, read_cell_output to page through its text, and
@@ -82,6 +84,7 @@ mcp.tool(execute_cells, annotations=_EXECUTE, output_schema={
     "required": ["result"],
     "x-fastmcp-wrap-result": True,
 })
+mcp.tool(kernel_status, annotations=_READ_ONLY)
 mcp.tool(interrupt_kernel, annotations=_DESTRUCTIVE)
 mcp.tool(stop_kernel, annotations=_IDEMPOTENT_DESTRUCTIVE)
 

@@ -24,7 +24,8 @@ class NotebookStdioTests(NotebookTestCase):
             self.assertEqual(
                 {tool.name for tool in tools},
                 {
-                    "create_notebook", "notebook_overview", "read_cell", "read_cells", "read_cell_image", "search_cells",
+                    "create_notebook", "notebook_overview", "read_cell", "read_cells", "read_cell_image", "read_cell_output",
+                    "search_cells",
                     "add_cell", "edit_cell",
                     "clear_output", "clear_outputs", "move_cell", "remove_cell", "remove_cells", "execute_cell",
                     "execute_cells", "interrupt_kernel", "stop_kernel",

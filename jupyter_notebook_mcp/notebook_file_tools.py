@@ -12,8 +12,11 @@ from ._notebook_store import (
     CellVersion,
     CellTarget,
     CellType,
+    ReadCellOutput,
     ReadCellResult,
     cell_index,
+    cell_output_at,
+    cell_output_page,
     cell_version,
     checked_cell_index,
     checked_cells,
@@ -145,7 +148,8 @@ async def read_cell(
         The cell data, index, ID, type, resource URI, and source hash. The
         `outputs_truncated` field indicates when the output preview was shortened.
         `output_indices` gives the original zero-based notebook index of each
-        entry in `cell.outputs`. Use `read_cell_image` only when the image itself is needed.
+        entry in `cell.outputs`. Use `read_cell_output` to page through one output
+        or `read_cell_image` when the image itself is needed.
     """
     if max_output_chars < 2:
         raise ValueError("max_output_chars must be at least 2")
@@ -193,6 +197,47 @@ async def read_cells(
         ]
 
 
+async def read_cell_output(
+    path: str,
+    output_index: int,
+    index: int | None = None,
+    cell_id: str | None = None,
+    *,
+    offset: int = 0,
+    length: int | None = None,
+    max_output_chars: int = DEFAULT_MAX_OUTPUT_CHARS,
+) -> ReadCellOutput:
+    """Read one saved output by its original index, with a bounded page of text.
+
+    Provide exactly one cell selector. Images are represented by MIME descriptors.
+    Errors are paged as text, starting with the error name and message, followed
+    by the saved traceback. Each call reads the current saved output.
+
+    Args:
+        path: Path to an existing .ipynb file on the server.
+        output_index: Zero-based position in the cell's saved outputs.
+        index: Zero-based position of the cell.
+        cell_id: ID of the cell.
+        offset: Zero-based character position within the output text. Defaults to 0.
+        length: Optional maximum number of text characters to return.
+        max_output_chars: Budget for the compact output JSON. Defaults to 1,000.
+
+    Returns:
+        The cell and output identifiers, the output page, and `next_offset` for
+        the next page. `next_offset` is null at the end. `output` is null when the
+        saved output has neither plain text, an error, nor an image descriptor.
+    """
+    if offset < 0:
+        raise ValueError("offset must be non-negative")
+    if length is not None and length < 1:
+        raise ValueError("length must be positive")
+    if max_output_chars < 2:
+        raise ValueError("max_output_chars must be at least 2")
+    async with open_cells(path) as (_, cells):
+        position = cell_index(cells, index, cell_id)
+        return cell_output_page(position, cells[position], output_index, offset, length, max_output_chars)
+
+
 async def read_cell_image(
     path: str,
     output_index: int,
@@ -216,10 +261,7 @@ async def read_cell_image(
         raise ValueError("An image MIME type is required")
     async with open_cells(path) as (_, cells):
         cell = cells[cell_index(cells, index, cell_id)]
-        outputs = cell.get("outputs", [])
-        if not 0 <= output_index < len(outputs):
-            raise ValueError(f"Output index out of range: {output_index}")
-        image = outputs[output_index].get("data", {}).get(mime_type)
+        image = cell_output_at(cell, output_index).get("data", {}).get(mime_type)
         if not isinstance(image, str) or not image:
             raise ValueError(f"Output {output_index} has no saved {mime_type} image")
 

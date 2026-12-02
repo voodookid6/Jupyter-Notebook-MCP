@@ -17,7 +17,7 @@ from anyio.to_thread import run_sync
 from nbformat import NotebookNode
 
 from ._async_utils import wait_for_task
-from ._notebook_store import cell_index, notebook_lock, open_cells
+from ._notebook_store import cell_index, error_output_text, notebook_lock, open_cells
 
 _logger = logging.getLogger(__name__)
 _MAX_SEARCH_MATCHES = 100
@@ -191,8 +191,7 @@ def _output_search_text(output: NotebookNode) -> str:
     if output["output_type"] == "stream":
         return cast(str, output["text"])
     if output["output_type"] == "error":
-        traceback = cast(list[str], output["traceback"])
-        return "\n".join([f"{output['ename']}: {output['evalue']}", *traceback])
+        return error_output_text(output)
 
     parts: list[str] = []
     for mime_type, value in cast(dict[str, object], output.get("data", {})).items():

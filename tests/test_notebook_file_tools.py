@@ -379,6 +379,53 @@ class NotebookFileToolTests(NotebookTestCase):
         self.assertEqual(default.content_hash, with_outputs.content_hash)
         self.assertEqual(self.path.read_bytes(), before)
 
+    async def test_read_cell_output_pages_saved_text_with_the_normal_budget(self) -> None:
+        text = 'é"\\\n' * DEFAULT_MAX_OUTPUT_CHARS
+        error = {
+            "output_type": "error", "ename": "ValueError", "evalue": "bad value",
+            "traceback": ["first frame", "last frame"],
+        }
+        write_notebook(self.path, output=text)
+        notebook = json.loads(self.path.read_bytes())
+        notebook["cells"][0]["outputs"].append(error)
+        self.path.write_text(json.dumps(notebook), encoding="utf-8")
+        before = self.path.read_bytes()
+        async with Client(mcp) as client:
+            args = {"path": str(self.path), "index": 0, "output_index": 0}
+            offset = 0
+            pages = []
+            for _ in range(20):
+                result = await client.call_tool("read_cell_output", {**args, "offset": offset})
+                assert result.structured_content is not None
+                page = result.structured_content
+                self.assertEqual((page["index"], page["cell_id"], page["output_index"]), (0, "existing", 0))
+                self.assertEqual(page["offset"], offset)
+                self.assertLessEqual(
+                    len(json.dumps(page["output"], separators=(",", ":"), ensure_ascii=False)),
+                    DEFAULT_MAX_OUTPUT_CHARS,
+                )
+                chunk = page["output"]["text"]
+                self.assertTrue(chunk)
+                pages.append(chunk)
+                if page["next_offset"] is None:
+                    break
+                offset += len(chunk)
+                self.assertEqual(page["next_offset"], offset)
+            self.assertEqual("".join(pages), text)
+
+            error_page = await client.call_tool("read_cell_output", {
+                "path": str(self.path), "cell_id": "existing", "output_index": 1, "offset": 22, "length": 5,
+            })
+            assert error_page.structured_content is not None
+            self.assertEqual(error_page.structured_content["output"], {"output_type": "error", "text": "first"})
+            self.assertEqual(error_page.structured_content["next_offset"], 27)
+            for invalid in ({"offset": -1}, {"length": 0}, {"max_output_chars": 2}, {"output_index": 2}):
+                with self.subTest(invalid=invalid):
+                    result = await client.call_tool("read_cell_output", {**args, **invalid}, raise_on_error=False)
+                    self.assertTrue(result.is_error)
+
+        self.assertEqual(self.path.read_bytes(), before)
+
     async def test_read_cell_image_requires_an_explicit_output_and_mime_type(self) -> None:
         png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAACklEQVR4nGNgAAAAAgABSK+kcQAAAABJRU5ErkJggg=="
         svg = '<svg xmlns="http://www.w3.org/2000/svg"><text>é</text></svg>'
@@ -424,6 +471,18 @@ class NotebookFileToolTests(NotebookTestCase):
             self.assertNotIn("attachments", markdown["cell"])
 
             args = {"path": str(self.path), "cell_id": preview.cell_id, "output_index": 2}
+            descriptor = await client.call_tool("read_cell_output", args)
+            self.assertTrue(all(isinstance(item, TextContent) for item in descriptor.content))
+            assert descriptor.structured_content is not None
+            self.assertEqual(descriptor.structured_content["output"], preview.cell["outputs"][1])
+            self.assertIsNone(descriptor.structured_content["next_offset"])
+            unsupported = await client.call_tool("read_cell_output", {**args, "output_index": 1})
+            assert unsupported.structured_content is not None
+            self.assertIsNone(unsupported.structured_content["output"])
+            display = await client.call_tool("read_cell_output", {**args, "output_index": 3, "offset": 1, "length": 2})
+            assert display.structured_content is not None
+            self.assertEqual(display.structured_content["output"]["data"], {"text/plain": "lo"})
+            self.assertEqual(display.structured_content["next_offset"], 3)
             for mime_type, expected in (("image/png", b64decode(png)), ("image/svg+xml", svg.encode("utf-8"))):
                 result = await client.call_tool("read_cell_image", {**args, "mime_type": mime_type})
                 self.assertIsNone(result.structured_content)

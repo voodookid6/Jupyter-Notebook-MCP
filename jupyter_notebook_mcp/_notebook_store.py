@@ -78,6 +78,14 @@ class ReadCellResult(CellVersion):
 
 
 @dataclass(frozen=True)
+class ReadCellOutput(CellReference):
+    output_index: int
+    output: dict[str, Any] | None
+    offset: int
+    next_offset: int | None
+
+
+@dataclass(frozen=True)
 class CellTarget:
     content_hash: str
     index: int | None = None
@@ -260,6 +268,17 @@ def _clip_output_text(text: str, limit: int) -> str:
     return text[:low]
 
 
+def cell_output_at(cell: NotebookNode, output_index: int) -> NotebookNode:
+    outputs = cast(list[NotebookNode], cell.get("outputs", []))
+    if not 0 <= output_index < len(outputs):
+        raise ValueError(f"Output index out of range: {output_index}")
+    return outputs[output_index]
+
+
+def error_output_text(output: dict[str, Any]) -> str:
+    return "\n".join([f"{output['ename']}: {output['evalue']}", *output["traceback"]])
+
+
 def _previewable_output(output: dict[str, Any]) -> dict[str, Any] | None:
     output_type = output["output_type"]
     if output_type == "stream":
@@ -290,6 +309,49 @@ def _previewable_output(output: dict[str, Any]) -> dict[str, Any] | None:
     if images:
         preview["images"] = images
     return preview
+
+
+def cell_output_page(
+    index: int,
+    cell: NotebookNode,
+    output_index: int,
+    offset: int,
+    length: int | None,
+    max_output_chars: int,
+) -> ReadCellOutput:
+    output = cell_output_at(cell, output_index)
+    preview = _previewable_output(output)
+    cell_id = cast(str, cell["id"])
+    if preview is None:
+        return ReadCellOutput(index, cell_id, output_index, None, offset, None)
+
+    output_type = preview["output_type"]
+    if output_type == "error":
+        preview = {"output_type": output_type, "text": error_output_text(output)}
+        fields, key = preview, "text"
+    elif output_type == "stream":
+        fields, key = preview, "text"
+    else:
+        fields, key = cast(dict[str, Any], preview["data"]), "text/plain"
+
+    text = fields.get(key)
+    if text is not None:
+        fields[key] = ""
+    available = max_output_chars - len(_output_encoder.encode(preview))
+    if available < 0:
+        raise ValueError("max_output_chars is too small for the output preview")
+
+    next_offset = None
+    if text is not None:
+        window = available if length is None else min(length, available)
+        page = _clip_output_text(text[offset:offset + window], available)
+        fields[key] = page
+        end = offset + len(page)
+        if end < len(text):
+            if not page:
+                raise ValueError("max_output_chars is too small to include any output text")
+            next_offset = end
+    return ReadCellOutput(index, cell_id, output_index, preview, offset, next_offset)
 
 
 def _output_preview(output: dict[str, Any], limit: int) -> dict[str, Any] | None:

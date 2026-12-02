@@ -175,13 +175,15 @@ async def read_cell_output(
     cell_id: str | None = None,
     *,
     mime_type: str | None = None,
+    output_hash: str | None = None,
     offset: int = 0,
     length: int | None = None,
     max_output_chars: int = DEFAULT_MAX_OUTPUT_CHARS,
 ) -> ReadCellOutput:
     """Page through one saved output. Provide exactly one cell selector.
 
-    Pass `next_offset` as `offset` to continue. Error pages contain the name,
+    Pass `next_offset` as `offset` and reuse `output_hash` to detect changed
+    output between pages. Error pages contain the name,
     message, and traceback in order. Images yield MIME descriptors. Each call
     reads the current saved output. `text_mime_types` lists representations that
     can be requested explicitly. `output` is null when no preview is available.
@@ -191,6 +193,7 @@ async def read_cell_output(
         index: Zero-based cell position.
         cell_id: Cell ID.
         mime_type: Exact representation from text_mime_types. Omit for the default preview.
+        output_hash: Hash returned by an earlier page of the same output and MIME type.
         offset: Zero-based text character position.
         length: Maximum text characters to return, if set.
         max_output_chars: Compact output JSON character budget, at least 2.
@@ -203,7 +206,10 @@ async def read_cell_output(
         raise ValueError("max_output_chars must be at least 2")
     async with open_cells(path) as (_, cells):
         position = cell_index(cells, index, cell_id)
-        return cell_output_page(position, cells[position], output_index, offset, length, max_output_chars, mime_type=mime_type)
+        return cell_output_page(
+            position, cells[position], output_index, offset, length, max_output_chars,
+            mime_type=mime_type, output_hash=output_hash,
+        )
 
 
 async def read_cell_image(

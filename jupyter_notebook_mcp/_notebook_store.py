@@ -96,6 +96,9 @@ class ReadCellOutput(CellReference):
     text_mime_types: list[str] = field(
         default_factory=list, metadata={"description": "Saved textual MIME types available for explicit retrieval."},
     )
+    output_hash: str | None = field(
+        default=None, metadata={"description": "Hash of the selected output text. Pass it when continuing a page."},
+    )
 
 
 @dataclass(frozen=True)
@@ -363,6 +366,7 @@ def cell_output_page(
     length: int | None,
     max_output_chars: int,
     mime_type: str | None = None,
+    output_hash: str | None = None,
 ) -> ReadCellOutput:
     output = cell_output_at(cell, output_index)
     data = output.get("data", {})
@@ -371,7 +375,10 @@ def cell_output_page(
         raise ValueError(f"Output {output_index} has no saved textual representation for {mime_type!r}")
     preview = _previewable_output(output, mime_type)
     cell_id = cast(str, cell["id"])
+    stale_message = "Saved output changed. Read it again from offset 0."
     if preview is None:
+        if output_hash is not None:
+            raise ValueError(stale_message)
         return ReadCellOutput(index, cell_id, output_index, None, offset, None, text_mime_types)
 
     output_type = preview["output_type"]
@@ -384,8 +391,15 @@ def cell_output_page(
         fields, key = cast(dict[str, Any], preview["data"]), mime_type or "text/plain"
 
     text = fields.get(key)
+    current_hash = None
     if text is not None:
         fields[key] = ""
+        identity = _output_encoder.encode([cell_id, output_index, mime_type, preview])
+        digest = blake2s(identity.encode("utf-8"), digest_size=16)
+        digest.update(text.encode("utf-8"))
+        current_hash = digest.hexdigest()
+    if output_hash is not None and output_hash != current_hash:
+        raise ValueError(stale_message)
     available = max_output_chars - len(_output_encoder.encode(preview))
     if available < 0:
         raise ValueError("max_output_chars is too small for the output preview")
@@ -400,7 +414,7 @@ def cell_output_page(
             if not page:
                 raise ValueError("max_output_chars is too small to include any output text")
             next_offset = end
-    return ReadCellOutput(index, cell_id, output_index, preview, offset, next_offset, text_mime_types)
+    return ReadCellOutput(index, cell_id, output_index, preview, offset, next_offset, text_mime_types, current_hash)
 
 
 def _output_preview(output: dict[str, Any], limit: int) -> dict[str, Any] | None:

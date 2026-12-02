@@ -397,13 +397,18 @@ class NotebookFileToolTests(NotebookTestCase):
         async with Client(mcp) as client:
             args = {"path": str(self.path), "index": 0, "output_index": 0}
             offset = 0
+            output_hash = None
             pages = []
             for _ in range(20):
-                result = await client.call_tool("read_cell_output", {**args, "offset": offset})
+                result = await client.call_tool("read_cell_output", {**args, "offset": offset, "output_hash": output_hash})
                 assert result.structured_content is not None
                 page = result.structured_content
                 self.assertEqual((page["index"], page["cell_id"], page["output_index"]), (0, "existing", 0))
                 self.assertEqual(page["offset"], offset)
+                if output_hash is None:
+                    output_hash = page["output_hash"]
+                    self.assertIsInstance(output_hash, str)
+                self.assertEqual(page["output_hash"], output_hash)
                 self.assertLessEqual(
                     len(json.dumps(page["output"], separators=(",", ":"), ensure_ascii=False)),
                     DEFAULT_MAX_OUTPUT_CHARS,
@@ -429,6 +434,31 @@ class NotebookFileToolTests(NotebookTestCase):
                     self.assertTrue(result.is_error)
 
         self.assertEqual(self.path.read_bytes(), before)
+
+    async def test_read_cell_output_rejects_continuation_after_output_changes(self) -> None:
+        write_notebook(self.path, output="first output data\n")
+        args = {"path": str(self.path), "cell_id": "existing", "output_index": 0, "length": 6}
+        async with Client(mcp) as client:
+            first = await client.call_tool("read_cell_output", args)
+            assert first.structured_content is not None
+            output_hash = first.structured_content["output_hash"]
+            offset = first.structured_content["next_offset"]
+            self.assertEqual(offset, 6)
+            self.assertIsInstance(output_hash, str)
+
+            write_notebook(self.path, output="other output data\n", execution_count=2)
+            stale = await client.call_tool("read_cell_output", {
+                **args, "offset": offset, "output_hash": output_hash,
+            }, raise_on_error=False)
+            self.assertTrue(stale.is_error)
+            [error] = stale.content
+            assert isinstance(error, TextContent)
+            self.assertIn("Saved output changed", error.text)
+
+            restarted = await client.call_tool("read_cell_output", args)
+            assert restarted.structured_content is not None
+            self.assertEqual(restarted.structured_content["output"]["text"], "other ")
+            self.assertNotEqual(restarted.structured_content["output_hash"], output_hash)
 
     async def test_searchable_mime_payloads_can_be_paged_explicitly(self) -> None:
         html = "<p>HTML needle</p>" + "é\n" * DEFAULT_MAX_OUTPUT_CHARS

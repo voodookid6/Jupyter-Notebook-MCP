@@ -14,6 +14,7 @@ from fastmcp.server.lifespan import lifespan
 from jupyter_client.kernelspec import KernelSpec, KernelSpecManager, NoSuchKernel
 from jupyter_client.manager import AsyncKernelManager
 from nbclient import NotebookClient
+from nbclient.exceptions import DeadKernelError
 from nbformat import NotebookNode
 
 from ._async_utils import wait_for_task
@@ -179,11 +180,10 @@ class KernelPool:
             await client.async_start_new_kernel_client()
         except BaseException as error:
             await self._stop_after_failure(path)
-            diagnostic = stderr.finish_startup()
+            diagnostic = stderr.diagnostic()
             if isinstance(error, Exception) and diagnostic:
                 raise RuntimeError(f"{error}\nKernel startup stderr:\n{diagnostic}") from error
             raise
-        stderr.finish_startup()
         return kernel, True
 
     @asynccontextmanager
@@ -195,8 +195,10 @@ class KernelPool:
         kernel.busy = True
         try:
             yield kernel.client, started
-        except BaseException:
+        except BaseException as error:
             await self._stop_after_failure(path)
+            if isinstance(error, DeadKernelError) and (diagnostic := kernel.stderr.diagnostic()):
+                raise DeadKernelError(f"{error}\nKernel stderr:\n{diagnostic}") from error
             raise
         else:
             kernel.idle_task = self._idle_tasks.create_task(self._expire(path, kernel))

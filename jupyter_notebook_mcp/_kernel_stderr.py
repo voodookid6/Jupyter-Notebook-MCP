@@ -9,7 +9,7 @@ if sys.platform == "win32":
     from msvcrt import open_osfhandle
 
 
-_MAX_STARTUP_STDERR_BYTES = 4096
+_MAX_STDERR_BYTES = 4096
 _STDERR_DRAIN_TIMEOUT = 0.25
 
 
@@ -36,10 +36,10 @@ def _open_pipe() -> tuple[IO[bytes], int]:
 
 
 class KernelStderr(asyncio.Protocol):
-    """Drain kernel stderr continuously and retain only a bounded startup tail."""
+    """Drain kernel stderr continuously and retain a bounded tail."""
 
     def __init__(self) -> None:
-        self._tail: bytes | None = b""
+        self._tail = b""
         self._closed = asyncio.Event()
         self._transport: asyncio.ReadTransport | None = None
 
@@ -55,27 +55,21 @@ class KernelStderr(asyncio.Protocol):
         return writer
 
     def data_received(self, data: bytes) -> None:
-        if self._tail is not None:
-            self._tail = (self._tail + data[-_MAX_STARTUP_STDERR_BYTES:])[-_MAX_STARTUP_STDERR_BYTES:]
+        self._tail = (self._tail + data[-_MAX_STDERR_BYTES:])[-_MAX_STDERR_BYTES:]
 
     def connection_lost(self, exc: Exception | None) -> None:
         self._closed.set()
 
-    def finish_startup(self) -> str:
-        tail = self._tail or b""
-        # Keep draining for the kernel's lifetime so stderr writes cannot block it.
-        self._tail = None
-        return tail.decode("utf-8", errors="replace").strip()
+    def diagnostic(self) -> str:
+        return self._tail.decode("utf-8", errors="replace").strip()
 
     async def close(self) -> None:
         if self._transport is None:
             return
         try:
-            if self._tail is not None:
-                # A descendant may still hold the write end after the kernel exits.
-                try:
-                    await asyncio.wait_for(self._closed.wait(), timeout=_STDERR_DRAIN_TIMEOUT)
-                except TimeoutError:
-                    pass
+            # A descendant may still hold the write end after the kernel exits.
+            await asyncio.wait_for(self._closed.wait(), timeout=_STDERR_DRAIN_TIMEOUT)
+        except TimeoutError:
+            pass
         finally:
             self._transport.close()

@@ -102,6 +102,36 @@ class NotebookStdioTests(NotebookTestCase):
             status = await client.call_tool("kernel_status", {"path": str(self.path)})
             self.assertEqual(status.structured_content, {"alive": False, "busy": None})
 
+    async def test_unexpected_kernel_exit_reports_bounded_runtime_stderr(self) -> None:
+        # Keep file descriptor 2 attached to the process stderr pipe during execution.
+        launcher = self.directory / "ipykernel_launcher.py"
+        launcher.write_text(
+            "from ipykernel.kernelapp import IPKernelApp\nIPKernelApp.launch_instance(capture_fd_output=False)\n",
+            encoding="utf-8",
+        )
+        write_notebook(self.path, source=(
+            "import os\n"
+            "os.write(2, b'early runtime stderr\\n' + b'x' * (1024 * 1024) + b'\\nruntime crash marker\\n')\n"
+            "os._exit(17)\n"
+        ))
+        transport = StdioTransport(sys.executable, ["-m", "jupyter_notebook_mcp"], keep_alive=False)
+        async with Client(transport) as client:
+            cell = await call_cell(client, "read_cell", self.path, index=0)
+            result = await client.call_tool("execute_cell", {
+                "path": str(self.path), "index": 0, "content_hash": cell.content_hash, "python_executable": sys.executable,
+            }, timeout=15, raise_on_error=False)
+            self.assertTrue(result.is_error)
+            [error] = result.content
+            assert isinstance(error, TextContent)
+            self.assertIn("Kernel died", error.text)
+            self.assertIn("Kernel stderr:\n", error.text)
+            stderr = error.text.split("Kernel stderr:\n", 1)[1]
+            self.assertIn("runtime crash marker", stderr)
+            self.assertNotIn("early runtime stderr", stderr)
+            self.assertLessEqual(len(stderr.encode("utf-8")), 4096)
+            status = await client.call_tool("kernel_status", {"path": str(self.path)})
+            self.assertEqual(status.structured_content, {"alive": False, "busy": None})
+
     async def test_kernel_startup_stderr_is_bounded_and_keeps_stdio_responsive(self) -> None:
         # The kernel's working directory is first on sys.path for python -m.
         launcher = self.directory / "ipykernel_launcher.py"

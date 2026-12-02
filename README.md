@@ -41,6 +41,8 @@ through a single output. Its default budget is also 1,000 characters of compact
 output JSON. Offsets count text characters before JSON escaping. Error pages
 include the error name, message, and traceback in order. A null `next_offset`
 marks the end of the available text.
+Pass the returned `output_hash` with `next_offset` to detect changes between
+pages. If the hash is stale, restart at offset zero.
 
 To retrieve an alternate representation found by `search_cells`, call
 `read_cell_output` with the match's `output_index` and the exact `mime_type`.
@@ -108,8 +110,8 @@ in-memory state.
 
 `kernel_status` only checks existing kernels. `busy` tracks this server's cell
 execution and is null if the kernel is absent, dead, starting, or stopping.
-If kernel startup fails, the tool error includes the final 4,096 bytes of
-kernel stderr when available.
+Startup failures and unexpected kernel exits during execution include the final
+4,096 bytes of kernel stderr in the tool error when available.
 
 Run the tests on four parallel workers with `uv run pytest -n 4`.
 Run serially with `uv run pytest`.

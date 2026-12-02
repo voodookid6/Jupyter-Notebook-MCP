@@ -49,7 +49,13 @@ ipykernel import check. Use execute_cell for one code cell or execute_cells to
 run each selected cell once in first-occurrence order. A kernel starts on
 demand and is reused for that notebook, so variables and imports persist while
 it is alive. fresh_kernel signals a new session, so rerun prerequisite cells
-if needed. Execution timeouts attempt to
+if needed.
+
+Prefer small, focused cells that perform one logical step.
+Avoid unnecessarily long-running cells. Increase the
+execution timeout explicitly when an operation requires it.
+
+Execution timeouts attempt to
 interrupt the kernel and return a tool error with structured details and a
 partial output preview. If kernel_reset is true, the kernel was stopped and its
 variables and imports were lost. Use kernel_status to inspect an existing kernel,

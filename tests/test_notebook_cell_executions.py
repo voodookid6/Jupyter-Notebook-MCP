@@ -131,8 +131,11 @@ class NotebookExecutionTests(NotebookTestCase):
                 self.assertTrue(rejected.is_error)
                 [error] = rejected.content
                 assert isinstance(error, TextContent)
-                self.assertIn("Install or repair ipykernel", error.text)
-                self.assertIn("No module named 'ipykernel_launcher'", error.text)
+                self.assertEqual(
+                    error.text,
+                    f'Python at "{python}" could not load ipykernel. '
+                    "Run that interpreter with `-m pip install ipykernel` or choose another kernel.",
+                )
                 self.assertEqual(self.path.read_bytes(), original)
                 self.assertEqual(
                     (await client.call_tool("kernel_status", path_arg)).structured_content,

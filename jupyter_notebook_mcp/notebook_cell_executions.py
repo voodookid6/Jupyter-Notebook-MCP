@@ -83,7 +83,10 @@ async def set_kernel_spec(
     """
     pool = cast(KernelPool, ctx.lifespan_context["kernels"])
     async with open_notebook(path) as (notebook_path, _):
-        selection = await pool.set_kernel_spec(notebook_path, python_executable, kernel_name)
+        try:
+            selection = await pool.set_kernel_spec(notebook_path, python_executable, kernel_name)
+        except ValueError as error:
+            raise ToolError(str(error)) from error
     if isinstance(selection, Path):
         return KernelSelection(str(selection), None)
     return KernelSelection(None, selection)

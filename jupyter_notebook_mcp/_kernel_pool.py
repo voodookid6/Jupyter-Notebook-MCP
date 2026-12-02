@@ -87,22 +87,23 @@ async def _check_python_kernel(python: Path, cwd: Path) -> None:
             )
     except TimeoutError as error:
         raise ValueError(
-            f"Checking ipykernel in {str(python)!r} timed out after {_PYTHON_CHECK_TIMEOUT_SECONDS} seconds."
+            f'Checking ipykernel in "{python}" timed out after {_PYTHON_CHECK_TIMEOUT_SECONDS} seconds.'
         ) from error
     except OSError as error:
-        raise ValueError(f"Could not run Python executable {str(python)!r}: {error}") from error
+        raise ValueError(f'Could not run Python executable "{python}": {error.strerror or error}') from error
     finally:
         close(writer)
         await stderr.close()
 
     if result.returncode:
-        message = (
-            f"Python executable {str(python)!r} could not import ipykernel_launcher and the ipykernel runtime "
-            f"(exit code {result.returncode}). Install or repair ipykernel in that Python environment."
+        _logger.debug(
+            "ipykernel import check for %s exited with code %d. Stderr:\n%s",
+            python, result.returncode, stderr.diagnostic(),
         )
-        if diagnostic := stderr.diagnostic():
-            message = f"{message}\n{diagnostic}"
-        raise ValueError(message)
+        raise ValueError(
+            f'Python at "{python}" could not load ipykernel. '
+            "Run that interpreter with `-m pip install ipykernel` or choose another kernel."
+        )
 
 
 def _registered_manager(kernel_name: str) -> AsyncKernelManager:

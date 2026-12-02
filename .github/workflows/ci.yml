@@ -33,21 +33,30 @@ jobs:
           enable-cache: true
 
       - name: Install locked dependencies
+        id: dependencies
         run: uv sync --locked
 
       - name: Run Pyright
+        id: pyright
+        uses: jakebailey/pyright-action@8ec14b5cfe41f26e5f41686a31eb6012758217ef # v3.0.2
+        with:
+          version: "1.1.407"
+          python-path: ${{ runner.os == 'Windows' && '.venv/Scripts/python.exe' || '.venv/bin/python' }}
+          python-version: ${{ matrix.python-version }}
+          extra-args: jupyter_notebook_mcp tests conftest.py
+
+      - name: Show Pyright result in the run summary
+        if: ${{ !cancelled() && (steps.pyright.outcome == 'success' || steps.pyright.outcome == 'failure') }}
         env:
-          PYRIGHT_PYTHON: ${{ runner.os == 'Windows' && '.venv/Scripts/python.exe' || '.venv/bin/python' }}
-          PYRIGHT_PYTHON_VERSION: ${{ matrix.python-version }}
-        run: >-
-          npx --yes pyright@1.1.407 --pythonpath "$PYRIGHT_PYTHON"
-          --pythonversion "$PYRIGHT_PYTHON_VERSION" jupyter_notebook_mcp tests conftest.py
+          PYRIGHT_OUTCOME: ${{ steps.pyright.outcome }}
+        run: printf '### Pyright\n\n**%s**. See the Pyright step for diagnostics.\n' "$PYRIGHT_OUTCOME" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Run pytest
         id: pytest
+        if: ${{ !cancelled() && steps.dependencies.outcome == 'success' }}
         run: |
           mkdir -p test-results
-          uv run --locked pytest -n 4 -vv --junitxml=test-results/pytest.xml \
+          uv run --locked pytest -n 10 -vv --junitxml=test-results/pytest.xml \
             -o junit_logging=all -o junit_log_passing_tests=false \
             2>&1 | tee test-results/pytest.log
 

@@ -141,6 +141,8 @@ async def read_cell(
     Returns:
         The cell data, index, ID, type, resource URI, and source hash. The
         `outputs_truncated` field indicates when the output preview was shortened.
+        `output_indices` gives the original zero-based notebook index of each
+        entry in `cell.outputs`.
     """
     if max_output_chars < 2:
         raise ValueError("max_output_chars must be at least 2")
@@ -172,7 +174,8 @@ async def read_cells(
 
     Returns:
         The cell data, selectors, resource URI, and source hash for each target, in request order.
-        Included outputs use the default preview limit for each cell.
+        Included outputs use the default preview limit for each cell. Each result's
+        `output_indices` maps its preview to the original notebook outputs.
     """
     if (indices is None) == (cell_ids is None):
         raise ValueError("Provide exactly one of indices or cell_ids")

@@ -103,7 +103,11 @@ class NotebookExecutionTests(NotebookTestCase):
 
     async def test_execution_truncates_responses_and_saves_full_output(self) -> None:
         output_length = 2 * DEFAULT_MAX_OUTPUT_CHARS
-        source = f"print('x' * {output_length})"
+        source = (
+            "from IPython.display import display\n"
+            f"display({{'text/html': 'y' * {output_length}}}, raw=True)\n"
+            f"print('x' * {output_length})"
+        )
         write_notebook(self.path, source=source)
         async with Client(mcp) as client:
             cell = await call_cell(client, "read_cell", self.path, index=0)
@@ -116,15 +120,19 @@ class NotebookExecutionTests(NotebookTestCase):
             assert single.structured_content is not None and batch.structured_content is not None
             for result in (single.structured_content, *batch.structured_content["result"]):
                 self.assertTrue(result["outputs_truncated"])
-                outputs = result["outputs"]
-                self.assertLessEqual(len(json.dumps(outputs, separators=(",", ":"))), DEFAULT_MAX_OUTPUT_CHARS)
-                self.assertTrue(outputs[0]["text"])
+                self.assertEqual(result["output_indices"], [1])
+                [preview] = result["outputs"]
+                self.assertLessEqual(len(json.dumps([preview], separators=(",", ":"))), DEFAULT_MAX_OUTPUT_CHARS)
+                self.assertTrue(preview["text"])
                 saved = await call_cell(
                     client, "read_cell", self.path, index=result["index"],
-                    include_outputs=True, max_output_chars=3 * DEFAULT_MAX_OUTPUT_CHARS,
+                    include_outputs=True, max_output_chars=5 * DEFAULT_MAX_OUTPUT_CHARS,
                 )
                 self.assertFalse(saved.outputs_truncated)
-                self.assertEqual(saved.cell["outputs"][0]["text"], "x" * output_length + "\n")
+                self.assertEqual(saved.output_indices, [0, 1])
+                display, stream = saved.cell["outputs"]
+                self.assertEqual(display["data"]["text/html"], "y" * output_length)
+                self.assertEqual(stream["text"], "x" * output_length + "\n")
 
     async def test_execution_prioritizes_the_last_display_over_all_earlier_displays(self) -> None:
         output_length = 2 * DEFAULT_MAX_OUTPUT_CHARS

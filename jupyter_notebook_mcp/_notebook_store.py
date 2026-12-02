@@ -4,7 +4,7 @@ from base64 import urlsafe_b64encode
 from collections.abc import AsyncGenerator, Sequence
 from contextlib import asynccontextmanager
 from copy import deepcopy
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from hashlib import blake2s
 from json import JSONEncoder
 from os import fstat
@@ -74,6 +74,7 @@ class ReadCellResult(CellVersion):
     cell: dict[str, Any]
     uri: str
     outputs_truncated: bool = False
+    output_indices: list[int] = field(default_factory=list)
 
 
 @dataclass(frozen=True)
@@ -322,9 +323,9 @@ def _fit_output(
 
 def _limit_outputs(
     outputs: list[dict[str, Any]], max_output_chars: int
-) -> tuple[list[dict[str, Any]], bool]:
+) -> tuple[list[dict[str, Any]], list[int], bool]:
     if not outputs:
-        return [], False
+        return [], [], False
 
     # Charge each output for a comma. The first output's unused comma covers one bracket.
     remaining = max_output_chars - 1
@@ -351,7 +352,13 @@ def _limit_outputs(
     if remaining and final_cost != final_size + 1:
         final_preview, final_cost = _fit_output(final_output, final_size, final_cost + remaining)
     previews[-1] = final_preview
-    return [preview for preview in previews if preview is not None], truncated or final_cost != final_size + 1
+    retained: list[dict[str, Any]] = []
+    output_indices: list[int] = []
+    for index, preview in enumerate(previews):
+        if preview is not None:
+            retained.append(preview)
+            output_indices.append(index)
+    return retained, output_indices, truncated or final_cost != final_size + 1
 
 
 def cell_version(index: int, cell: NotebookNode) -> CellVersion:
@@ -360,7 +367,7 @@ def cell_version(index: int, cell: NotebookNode) -> CellVersion:
 
 def cell_output_preview(
     cell: NotebookNode, max_output_chars: int = DEFAULT_MAX_OUTPUT_CHARS
-) -> tuple[list[dict[str, Any]], bool]:
+) -> tuple[list[dict[str, Any]], list[int], bool]:
     outputs = cast(list[dict[str, Any]], cell.get("outputs", []))
     return _limit_outputs(outputs, max_output_chars)
 
@@ -376,14 +383,16 @@ def read_cell_result(
     version = cell_version(index, cell)
     data = cast(dict[str, Any], cell).copy()
     outputs_truncated = False
+    output_indices: list[int] = []
     if "outputs" in data:
         if include_outputs:
-            data["outputs"], outputs_truncated = cell_output_preview(cell, max_output_chars)
+            data["outputs"], output_indices, outputs_truncated = cell_output_preview(cell, max_output_chars)
         else:
             del data["outputs"]
     uri = CELL_URI_TEMPLATE.format(path=quote(str(path), safe=""), cell_id=quote(version.cell_id, safe=""))
     return ReadCellResult(
         index, version.cell_id, version.content_hash, cast(CellType, cell["cell_type"]), data, uri, outputs_truncated,
+        output_indices,
     )
 
 async def create_notebook_file(path: str) -> Path:

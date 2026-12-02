@@ -265,6 +265,8 @@ class NotebookFileToolTests(NotebookTestCase):
         self.assertEqual(default.cell_type, "code")
         self.assertEqual(default.cell["source"], "print(1)")
         self.assertNotIn("outputs", default.cell)
+        self.assertEqual(default.output_indices, [])
+        self.assertEqual(with_outputs.output_indices, [0])
         self.assertEqual(
             with_outputs.cell["outputs"],
             [{"output_type": "stream", "name": "stdout", "text": "1\n"}],
@@ -325,6 +327,7 @@ class NotebookFileToolTests(NotebookTestCase):
         async with Client(mcp) as client:
             result = await call_cell(client, "read_cell", self.path, index=0, include_outputs=True)
             self.assertTrue(result.outputs_truncated)
+            self.assertEqual(result.output_indices, [0, 1])
             stream, actual_error = result.cell["outputs"]
             self.assertTrue(stream["text"])
             self.assertLess(len(stream["text"]), len(stream_text))
@@ -334,7 +337,12 @@ class NotebookFileToolTests(NotebookTestCase):
             self.path.write_text(json.dumps(notebook), encoding="utf-8")
             result = await call_cell(client, "read_cell", self.path, index=0, include_outputs=True)
             self.assertTrue(result.outputs_truncated)
+            self.assertEqual(result.output_indices, [1])
             [actual_error] = result.cell["outputs"]
+            batch = await client.call_tool(
+                "read_cells", {"path": str(self.path), "indices": [0], "include_outputs": True},
+            )
+            self.assertEqual(batch.structured_content, {"result": [asdict(result)]})
             self.assertEqual(actual_error["ename"], "ValueError")
             self.assertEqual(actual_error["evalue"], "example")
             [frame] = actual_error["traceback"]

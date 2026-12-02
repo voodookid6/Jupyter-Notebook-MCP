@@ -28,7 +28,9 @@ Tools that return cell outputs preview up to 1,000 characters of compact output 
 per cell. The final successful output gets about three quarters of the budget
 and earlier outputs share the rest. Unused space is redistributed. A final
 error gets first claim on the whole budget. `outputs_truncated` indicates that
-output was clipped or omitted from the response. Use `read_cell` with `include_outputs: true` and a larger
+output was clipped or omitted from the response. `output_indices` gives the original
+zero-based notebook index of each preview entry, in preview order. This list is
+empty when the response includes no outputs. Use `read_cell` with `include_outputs: true` and a larger
 `max_output_chars` to inspect more of the saved output.
 
 Indices are zero-based. Read results include the cell data, index, ID, type,

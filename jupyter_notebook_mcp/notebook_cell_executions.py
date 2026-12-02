@@ -1,5 +1,5 @@
 from collections.abc import AsyncIterator
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, cast
 
@@ -27,6 +27,7 @@ class ExecutedCell(CellReference):
     fresh_kernel: bool
     skipped: bool
     failed: bool
+    output_indices: list[int] = field(default_factory=list)
 
 
 @dataclass(frozen=True)
@@ -63,7 +64,8 @@ async def execute_cell(
         python_executable: Absolute path to the client's Python on the server.
 
     Returns:
-        The cell's index, ID, output preview, and execution flags. `fresh_kernel`
+        The cell's index, ID, output preview, and execution flags. `output_indices`
+        gives the original zero-based notebook index of each previewed output. `fresh_kernel`
         marks kernel startup, `skipped` marks a cell that did not run, and
         `failed` marks a kernel-reported error. Use read_cell for saved cell data.
     """
@@ -100,6 +102,7 @@ async def execute_cells(
 
     Returns:
         Cell indices, IDs, output previews, and execution flags in request order.
+        Each result's `output_indices` maps its preview to the original notebook outputs.
         If the batch started the kernel, only the first result has
         `fresh_kernel` set to true.
     """
@@ -121,7 +124,7 @@ async def execute_cells(
                     failed = True
                 # NBClient replaces outputs only when the cell runs.
                 skipped = not failed and executed.get("outputs") is previous_outputs
-                outputs, outputs_truncated = cell_output_preview(executed)
+                outputs, output_indices, outputs_truncated = cell_output_preview(executed)
                 yield ExecutedCell(
                     index=index,
                     cell_id=cast(str, executed["id"]),
@@ -130,6 +133,7 @@ async def execute_cells(
                     fresh_kernel=started and offset == 0,
                     skipped=skipped,
                     failed=failed,
+                    output_indices=output_indices,
                 )
                 if failed and not continue_on_error:
                     break

@@ -1,3 +1,4 @@
+import asyncio
 import json
 import sys
 from dataclasses import asdict
@@ -160,3 +161,66 @@ class NotebookStdioTests(NotebookTestCase):
             self.assertLessEqual(len(stderr.encode("utf-8")), 4096)
             status = await client.call_tool("kernel_status", {"path": str(self.path)})
             self.assertEqual(status.structured_content, {"alive": False, "busy": None})
+
+    async def test_kernel_starts_after_writing_more_stderr_than_a_pipe_can_hold(self) -> None:
+        launcher = self.directory / "ipykernel_launcher.py"
+        launcher.write_text(
+            "import sys\n"
+            "from ipykernel.kernelapp import IPKernelApp\n"
+            "sys.stderr.buffer.write(b'x' * (2 * 1024 * 1024))\n"
+            "sys.stderr.flush()\n"
+            "IPKernelApp.launch_instance()\n",
+            encoding="utf-8",
+        )
+        transport = StdioTransport(sys.executable, ["-m", "jupyter_notebook_mcp"], keep_alive=False)
+        async with Client(transport) as client:
+            cell = await call_cell(client, "read_cell", self.path, index=0)
+            result = await client.call_tool("execute_cell", {
+                "path": str(self.path), "index": 0, "content_hash": cell.content_hash, "python_executable": sys.executable,
+            }, timeout=20)
+            assert result.structured_content is not None
+            self.assertIs(result.structured_content["fresh_kernel"], True)
+            self.assertEqual(result.structured_content["outputs"], [
+                {"output_type": "stream", "name": "stdout", "text": "1\n"},
+            ])
+
+    async def test_kernel_status_remains_responsive_during_execution(self) -> None:
+        started = self.directory / "cell-started"
+        release = self.directory / "release-cell"
+        write_notebook(self.path, source=(
+            "from pathlib import Path\n"
+            "from time import sleep\n"
+            f"Path({str(started)!r}).touch()\n"
+            f"while not Path({str(release)!r}).is_file():\n"
+            "    sleep(0.05)\n"
+            "print('finished')\n"
+        ))
+        transport = StdioTransport(sys.executable, ["-m", "jupyter_notebook_mcp"], keep_alive=False)
+        async with Client(transport) as client:
+            cell = await call_cell(client, "read_cell", self.path, index=0)
+            path_args = {"path": str(self.path)}
+            async with asyncio.TaskGroup() as tasks:
+                execution = tasks.create_task(client.call_tool("execute_cell", {
+                    **path_args, "index": 0, "content_hash": cell.content_hash, "python_executable": sys.executable,
+                    "timeout": 30,
+                }, timeout=35))
+                try:
+                    async with asyncio.timeout(15):
+                        while not started.is_file():
+                            if execution.done():
+                                await execution
+                                self.fail("Cell execution completed before writing the start marker")
+                            await asyncio.sleep(0.05)
+                    status = await client.call_tool("kernel_status", path_args, timeout=3)
+                    self.assertEqual(status.structured_content, {"alive": True, "busy": True})
+                    self.assertFalse(execution.done())
+                finally:
+                    release.touch()
+
+            result = execution.result()
+            assert result.structured_content is not None
+            self.assertEqual(result.structured_content["outputs"], [
+                {"output_type": "stream", "name": "stdout", "text": "finished\n"},
+            ])
+            status = await client.call_tool("kernel_status", path_args, timeout=3)
+            self.assertEqual(status.structured_content, {"alive": True, "busy": False})

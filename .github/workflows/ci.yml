@@ -44,4 +44,24 @@ jobs:
           --pythonversion "$PYRIGHT_PYTHON_VERSION" jupyter_notebook_mcp tests conftest.py
 
       - name: Run pytest
-        run: uv run --locked pytest -n 4
+        id: pytest
+        run: |
+          mkdir -p test-results
+          uv run --locked pytest -n 4 -vv --junitxml=test-results/pytest.xml \
+            -o junit_logging=all -o junit_log_passing_tests=false \
+            2>&1 | tee test-results/pytest.log
+
+      - name: Upload pytest results
+        if: ${{ !cancelled() && (steps.pytest.outcome == 'success' || steps.pytest.outcome == 'failure') }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: pytest-${{ matrix.os }}-python-${{ matrix.python-version }}
+          path: test-results/
+          if-no-files-found: error
+
+      - name: Show pytest results in the run summary
+        if: ${{ !cancelled() && (steps.pytest.outcome == 'success' || steps.pytest.outcome == 'failure') }}
+        uses: test-summary/action@37b508cfee6d4d080eedd00b5bb240a6a784a6a5 # v2.6
+        with:
+          paths: test-results/pytest.xml
+          folded: true

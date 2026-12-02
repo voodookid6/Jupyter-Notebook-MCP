@@ -14,6 +14,7 @@ from .notebook_cell_executions import (
     execute_cells,
     interrupt_kernel,
     kernel_status,
+    set_kernel_spec,
     stop_kernel,
 )
 from .notebook_file_tools import (
@@ -40,9 +41,12 @@ Prefer cell IDs when positions may change. Pass the latest source content_hash
 when editing, moving, removing, clearing outputs, or executing a cell. If the
 hash is stale, reread the cell before retrying. edit_cell replaces the full source.
 
-Use execute_cell for one code cell or execute_cells to run a batch in order. A
-kernel starts on demand and is reused for that notebook, so variables and imports
-persist while it is alive. fresh_kernel signals a new session, so rerun any
+Use set_kernel_spec once per notebook path to choose a Python executable or
+registered kernelspec if needed. The selection applies to future execution
+without starting a kernel. Use execute_cell for one code cell or execute_cells
+to run a batch in order. A kernel starts on demand and is reused for that notebook,
+so variables and imports persist while it is alive. fresh_kernel signals a new
+session, so rerun any
 prerequisite cells if needed. Execution timeouts attempt to interrupt the kernel.
 Check kernel_reset in the timeout response. If true, the kernel was stopped and
 its variables and imports were lost. Use kernel_status to inspect an existing kernel,
@@ -80,6 +84,7 @@ mcp.tool(clear_outputs, annotations=_IDEMPOTENT_DESTRUCTIVE)
 mcp.tool(move_cell, annotations=_DESTRUCTIVE)
 mcp.tool(remove_cell, annotations=_DESTRUCTIVE)
 mcp.tool(remove_cells, annotations=_DESTRUCTIVE)
+mcp.tool(set_kernel_spec, annotations=_IDEMPOTENT_DESTRUCTIVE)
 executed_cell_schema = mcp.add_tool(Tool.from_function(execute_cell, annotations=_EXECUTE)).output_schema
 assert executed_cell_schema is not None
 # FastMCP consumes the generator into a list. Wrap it in an MCP structured result.

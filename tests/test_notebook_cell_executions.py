@@ -28,7 +28,10 @@ class NotebookExecutionTests(NotebookTestCase):
         environment = self.directory / "client environment"
         await asyncio.to_thread(EnvBuilder(with_pip=False).create, environment)
         python = environment / ("Scripts/python.exe" if name == "nt" else "bin/python")
-        write_notebook(self.path, source="import sys\nprint(sys.executable + '\\n' + sys.prefix)")
+        source = "import os, sys\nprint(sys.executable + '\\n' + sys.prefix)\nprint(os.getenv('TEST_KERNEL_SPEC', ''))"
+        write_notebook(self.path, source=source)
+        other = self.directory / "other.ipynb"
+        write_notebook(other, source=source)
         jupyter_data = self.directory / "jupyter"
 
         # Make the test's ipykernel available without installing packages into the client venv.
@@ -36,38 +39,81 @@ class NotebookExecutionTests(NotebookTestCase):
             environ.pop("JUPYTER_NOTEBOOK_MCP_PYTHON_EXECUTABLE", None)
             async with Client(mcp) as client:
                 cell = await call_cell(client, "read_cell", self.path, index=0)
-                args = {"path": str(self.path), "index": 0, "content_hash": cell.content_hash}
-                unconfigured = await client.call_tool("execute_cell", args, raise_on_error=False)
+                path_arg = {"path": str(self.path)}
+                args = {**path_arg, "index": 0, "content_hash": cell.content_hash}
+                original = self.path.read_bytes()
+                selected = await client.call_tool("set_kernel_spec", {**path_arg, "python_executable": str(python)})
+                self.assertEqual(selected.structured_content, {"python_executable": str(python), "kernel_name": None})
+                status = await client.call_tool("kernel_status", path_arg)
+                self.assertEqual(status.structured_content, {"alive": False, "busy": None})
+                self.assertEqual(self.path.read_bytes(), original)
+                other_args = {**args, "path": str(other)}
+                unconfigured = await client.call_tool("execute_cell", other_args, raise_on_error=False)
                 self.assertTrue(unconfigured.is_error)
 
-                first = await client.call_tool("execute_cell", {**args, "python_executable": str(python)})
+                first = await client.call_tool("execute_cell", args)
                 assert first.structured_content is not None
                 lines = first.structured_content["outputs"][0]["text"].splitlines()
-                self.assertEqual([Path(line) for line in lines], [python, environment])
+                self.assertEqual([Path(line) for line in lines[:2]], [python, environment])
                 self.assertIs(first.structured_content["fresh_kernel"], True)
 
                 changed = await client.call_tool(
-                    "execute_cell", {**args, "python_executable": executable}, raise_on_error=False,
+                    "set_kernel_spec", {**path_arg, "python_executable": executable}, raise_on_error=False,
                 )
                 self.assertTrue(changed.is_error)
                 reused = await client.call_tool("execute_cell", args)
                 assert reused.structured_content is not None
                 self.assertIs(reused.structured_content["fresh_kernel"], False)
 
-                await client.call_tool("stop_kernel", {"path": str(self.path)})
+                await client.call_tool("stop_kernel", path_arg)
+                restarted = await client.call_tool("execute_cells", {**path_arg, "targets": [{
+                    "index": 0, "content_hash": cell.content_hash,
+                }]})
+                assert restarted.structured_content is not None
+                [result] = restarted.structured_content["result"]
+                self.assertIs(result["fresh_kernel"], True)
+                self.assertEqual(result["outputs"], first.structured_content["outputs"])
+                await client.call_tool("stop_kernel", path_arg)
+
                 meta = {"display_name": "Client Python", "language": "python"}
                 spec = jupyter_data / "kernels" / "client-python"
                 spec.mkdir(parents=True)
                 (spec / "kernel.json").write_text(json.dumps({
                     **meta, "argv": [str(python), "-m", "ipykernel_launcher", "-f", "{connection_file}"],
+                    "env": {"TEST_KERNEL_SPEC": "registered"},
                 }), encoding="utf-8")
-                notebook = json.loads(self.path.read_text(encoding="utf-8"))
+                notebook = json.loads(other.read_text(encoding="utf-8"))
                 notebook["metadata"]["kernelspec"] = {**meta, "name": "client-python"}
-                self.path.write_text(json.dumps(notebook), encoding="utf-8")
-                configured = await client.call_tool("execute_cell", args)
+                other.write_text(json.dumps(notebook), encoding="utf-8")
+                fallback = await client.call_tool("execute_cell", other_args)
+                assert fallback.structured_content is not None
+                selected = await client.call_tool("set_kernel_spec", {**path_arg, "kernel_name": "client-python"})
+                self.assertEqual(selected.structured_content, {"python_executable": None, "kernel_name": "client-python"})
+                status = await client.call_tool("kernel_status", path_arg)
+                self.assertEqual(status.structured_content, {"alive": False, "busy": None})
+                with patch.dict(environ, {"JUPYTER_NOTEBOOK_MCP_PYTHON_EXECUTABLE": executable}):
+                    configured = await client.call_tool("execute_cell", args)
                 assert configured.structured_content is not None
                 lines = configured.structured_content["outputs"][0]["text"].splitlines()
-                self.assertEqual([Path(line) for line in lines], [python, environment])
+                self.assertEqual([Path(line) for line in lines[:2]], [python, environment])
+                self.assertEqual(lines[2:], ["registered"])
+                self.assertEqual(configured.structured_content["outputs"], fallback.structured_content["outputs"])
+
+    async def test_kernel_selection_rejects_invalid_selectors(self) -> None:
+        async with Client(mcp) as client:
+            path_arg = {"path": str(self.path)}
+            for args, message in (
+                ({}, "Provide exactly one"),
+                ({"python_executable": executable, "kernel_name": "python3"}, "Provide exactly one"),
+                ({"python_executable": "relative-python"}, "absolute path"),
+                ({"kernel_name": "missing-mcp-test-kernel"}, "Registered kernel not found"),
+            ):
+                with self.subTest(args=args):
+                    result = await client.call_tool("set_kernel_spec", {**path_arg, **args}, raise_on_error=False)
+                    self.assertTrue(result.is_error)
+                    [error] = result.content
+                    assert isinstance(error, TextContent)
+                    self.assertIn(message, error.text)
 
     async def test_execute_checks_hash_and_reuses_kernel_until_stopped(self) -> None:
         write_notebook(self.path, source="value = 42")
@@ -488,9 +534,10 @@ class NotebookExecutionTests(NotebookTestCase):
         async with Client(mcp) as client:
             first = await call_cell(client, "read_cell", self.path, index=0)
             first_target = {"cell_id": first.cell_id, "content_hash": first.content_hash}
-            await client.call_tool("execute_cell", {
-                "path": str(self.path), **first_target, "python_executable": executable,
+            await client.call_tool("set_kernel_spec", {
+                "path": str(self.path), "python_executable": executable,
             })
+            await client.call_tool("execute_cell", {"path": str(self.path), **first_target})
             later = await call_tool_as(client, "add_cell", self.path, CellVersion, source="print('sentinel' in globals())")
             later_target = {"cell_id": later.cell_id, "content_hash": later.content_hash}
             args = {
@@ -523,7 +570,7 @@ class NotebookExecutionTests(NotebookTestCase):
             status = await client.call_tool("kernel_status", {"path": str(self.path)})
             self.assertEqual(status.structured_content, {"alive": False, "busy": None})
             recovered = await client.call_tool("execute_cell", {
-                "path": str(self.path), **later_target, "python_executable": executable,
+                "path": str(self.path), **later_target,
             })
             assert recovered.structured_content is not None
             self.assertIs(recovered.structured_content["fresh_kernel"], True)

@@ -25,7 +25,7 @@ class KernelCleanupTests(IsolatedAsyncioTestCase):
         )
         self.make_manager = self.enterContext(patch(
             "jupyter_notebook_mcp._kernel_pool._make_manager",
-            return_value=(self.manager, Path("python")),
+            return_value=self.manager,
         ))
         self.enterContext(patch(
             "jupyter_notebook_mcp._kernel_pool._NotebookClient",
@@ -79,7 +79,7 @@ class KernelCleanupTests(IsolatedAsyncioTestCase):
                 close=AsyncMock(),
             ),
         ]
-        self.make_manager.side_effect = [(manager, Path("python")) for manager in managers]
+        self.make_manager.side_effect = managers
         with (
             patch("jupyter_notebook_mcp._kernel_pool._NotebookClient", side_effect=clients),
             patch("jupyter_notebook_mcp._kernel_pool.KernelStderr", side_effect=stderr),

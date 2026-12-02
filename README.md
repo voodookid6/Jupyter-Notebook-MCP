@@ -53,6 +53,7 @@ Cell tools take an existing `.ipynb` path on the server.
 | `move_cell` | Move a cell selected by `index` or `cell_id` to its final zero-based `new_index`, from 0 through the cell count minus 1. Requires `content_hash`. Returns old and new indices. |
 | `remove_cell` | Delete a cell selected by `index` or `cell_id`. Requires `content_hash` and returns the cell's former index and ID. |
 | `remove_cells` | Delete a batch in one save. Each item in `targets` needs an `index` or `cell_id` and a matching `content_hash`. A failed check cancels the batch. |
+| `set_kernel_spec` | Select a kernel for a notebook path using either `python_executable` or `kernel_name`. The kernel starts on demand during execution. |
 | `execute_cell` | Execute a code cell by `index` or `cell_id`. Requires `content_hash` and accepts `timeout` in seconds. Returns an output preview and execution status. |
 | `execute_cells` | Execute a batch in request order on one kernel. Each item in `targets` needs an `index` or `cell_id` and a matching `content_hash`. One `timeout` applies to each cell. Saves the notebook once when execution ends and returns a result for each processed cell. Stops when the kernel reports a cell error unless `continue_on_error` is true. |
 | `kernel_status` | Check whether the notebook's managed kernel is alive and whether the server is executing cells on it. |
@@ -129,13 +130,15 @@ The notebook saves the collected outputs, including outputs from earlier cells.
 appears on the first result only. `skipped` is true for blank code cells and code cells
 tagged `skip-execution`. Their output preview comes from the saved notebook.
 
-Pass `python_executable` to `execute_cell` or `execute_cells` to choose the
-client environment's Python. Use an absolute path accessible to the MCP server.
-The selected environment needs `ipykernel`. To set a default when launching the
-MCP server, set `JUPYTER_NOTEBOOK_MCP_PYTHON_EXECUTABLE` to that interpreter.
-With neither set, execution requires a registered notebook kernelspec with an
-absolute executable outside the MCP server environment. Use `stop_kernel`
-before changing the interpreter for a live notebook.
+Call `set_kernel_spec` once per notebook path to select the kernel for future
+executions. Pass either `python_executable`, an absolute path to Python with
+`ipykernel` on the MCP server, or `kernel_name`, the name of a registered
+Jupyter kernelspec. The selection lives in the MCP server process and survives
+kernel stops. Use `stop_kernel` before changing the selection for a live kernel.
+Without an explicit selection, execution uses
+`JUPYTER_NOTEBOOK_MCP_PYTHON_EXECUTABLE` when set. Otherwise it uses the
+notebook's registered kernelspec if it has an absolute executable outside the
+MCP server environment.
 
 The kernel starts in the notebook's directory. Kernels stop
 after 30 minutes of inactivity by default. Set

@@ -66,10 +66,22 @@ def _python_path(value: str) -> Path:
     return path
 
 
-def _make_manager(notebook: NotebookNode, python_path: Path | None) -> tuple[AsyncKernelManager, Path]:
-    if python_path is not None:
-        manager = AsyncKernelManager(kernel_name="python3", kernel_spec_manager=_PythonKernelSpecManager(python_path))
-        return manager, python_path
+def _registered_manager(kernel_name: str) -> AsyncKernelManager:
+    manager = AsyncKernelManager(kernel_name=kernel_name)
+    try:
+        spec = manager.kernel_spec
+    except NoSuchKernel as error:
+        raise ValueError(f"Registered kernel not found: {kernel_name!r}") from error
+    if spec is None or not spec.argv:
+        raise ValueError(f"Registered kernel has no launch command: {kernel_name!r}")
+    return manager
+
+
+def _make_manager(notebook: NotebookNode, selection: Path | str | None) -> AsyncKernelManager:
+    if isinstance(selection, Path):
+        return AsyncKernelManager(kernel_name="python3", kernel_spec_manager=_PythonKernelSpecManager(selection))
+    if selection is not None:
+        return _registered_manager(selection)
 
     metadata = cast(dict[str, object], notebook["metadata"])
     kernelspec = metadata.get("kernelspec")
@@ -86,9 +98,9 @@ def _make_manager(notebook: NotebookNode, python_path: Path | None) -> tuple[Asy
                 server_python = Path(executable)
                 same_directory = launcher.parent.resolve() == server_python.parent.resolve()
                 if not same_directory or launcher.resolve() != server_python.resolve():
-                    return manager, launcher
+                    return manager
     raise ValueError(
-        f"Set python_executable or {_PYTHON_SETTING}, or select a registered notebook "
+        f"Use set_kernel_spec or set {_PYTHON_SETTING}, or select a registered notebook "
         "kernel with an absolute executable outside the MCP server environment."
     )
 
@@ -185,7 +197,6 @@ class _NotebookClient(NotebookClient):
 class _Kernel:
     manager: _KernelManager
     client: _NotebookClient
-    executable: Path
     stderr: KernelStderr
     busy: bool | None = None
     idle_task: asyncio.Task[None] | None = None
@@ -207,31 +218,47 @@ class KernelPool:
         if not isfinite(self._idle_timeout) or self._idle_timeout <= 0:
             raise ValueError(f"{setting} must be a positive number of seconds")
         self._kernels: dict[Path, _Kernel] = {}
+        self._selections: dict[Path, Path | str] = {}
         self._idle_tasks = idle_tasks
 
-    async def _get_or_start(
-        self, path: Path, notebook: NotebookNode, python_executable: str | None
-    ) -> tuple[_Kernel, bool]:
-        requested = _python_path(python_executable) if python_executable is not None else None
+    async def set_kernel_spec(
+        self, path: Path, python_executable: str | None, kernel_name: str | None,
+    ) -> Path | str:
+        """Record a selection while the caller holds the notebook lock."""
+        if (python_executable is None) == (kernel_name is None):
+            raise ValueError("Provide exactly one of python_executable or kernel_name")
+        if kernel_name is not None:
+            if not kernel_name or kernel_name != kernel_name.strip():
+                raise ValueError("kernel_name must be a registered Jupyter kernel name")
+            _registered_manager(kernel_name)
+            selection: Path | str = kernel_name
+        else:
+            assert python_executable is not None
+            selection = _python_path(python_executable)
+        if self._selections.get(path) != selection:
+            if (await self.status(path)).alive:
+                raise ValueError("Use stop_kernel before changing the selection for a live kernel")
+            self._selections[path] = selection
+        return selection
+
+    async def _get_or_start(self, path: Path, notebook: NotebookNode) -> tuple[_Kernel, bool]:
         kernel = self._kernels.get(path)
         if kernel is not None:
-            if kernel.shutdown_task is None:
-                if requested is not None and requested != kernel.executable:
-                    raise ValueError("Stop the notebook's kernel before changing python_executable")
-                if await kernel.manager.is_alive() and kernel.shutdown_task is None:
-                    self._cancel_idle(kernel)
-                    return kernel, False
+            if kernel.shutdown_task is None and await kernel.manager.is_alive() and kernel.shutdown_task is None:
+                self._cancel_idle(kernel)
+                return kernel, False
             await self.stop(path)
 
+        selection = self._selections.get(path)
         configured = getenv(_PYTHON_SETTING)
-        if requested is None and configured:
-            requested = _python_path(configured)
+        if selection is None and configured:
+            selection = _python_path(configured)
         retries = 0
         while True:
-            manager, launcher = _make_manager(notebook, requested)
+            manager = _make_manager(notebook, selection)
             client = _NotebookClient(notebook, manager)
             stderr = KernelStderr()
-            kernel = _Kernel(cast(_KernelManager, manager), client, launcher, stderr)
+            kernel = _Kernel(cast(_KernelManager, manager), client, stderr)
             self._kernels[path] = kernel
             try:
                 writer = await stderr.open()
@@ -264,11 +291,9 @@ class KernelPool:
             return kernel, True
 
     @asynccontextmanager
-    async def use_kernel(
-        self, path: Path, notebook: NotebookNode, python_executable: str | None = None
-    ) -> AsyncGenerator[tuple[_NotebookClient, bool], None]:
+    async def use_kernel(self, path: Path, notebook: NotebookNode) -> AsyncGenerator[tuple[_NotebookClient, bool], None]:
         """Provide a live kernel with its idle timer paused while it is in use."""
-        kernel, started = await self._get_or_start(path, notebook, python_executable)
+        kernel, started = await self._get_or_start(path, notebook)
         kernel.busy = True
         try:
             yield kernel.client, started

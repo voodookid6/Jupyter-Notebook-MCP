@@ -25,7 +25,7 @@ class NotebookStdioTests(NotebookTestCase):
             assert instructions is not None
             for term in (
                 "notebook_overview", "search_cells", "read_cells", "content_hash", "edit_cell", "fresh_kernel",
-                "outputs_filtered", "text_mime_types", "kernel_reset",
+                "outputs_filtered", "text_mime_types", "kernel_reset", "set_kernel_spec",
             ):
                 self.assertIn(term, instructions)
 
@@ -37,7 +37,7 @@ class NotebookStdioTests(NotebookTestCase):
                     "search_cells",
                     "add_cell", "edit_cell",
                     "clear_output", "clear_outputs", "move_cell", "remove_cell", "remove_cells", "execute_cell",
-                    "execute_cells", "kernel_status", "interrupt_kernel", "stop_kernel",
+                    "execute_cells", "set_kernel_spec", "kernel_status", "interrupt_kernel", "stop_kernel",
                 },
             )
             read_only = {
@@ -45,7 +45,9 @@ class NotebookStdioTests(NotebookTestCase):
                 "kernel_status",
             }
             additive = {"create_notebook", "add_cell"}
-            idempotent_writes = {"create_notebook", "edit_cell", "clear_output", "clear_outputs", "stop_kernel"}
+            idempotent_writes = {
+                "create_notebook", "edit_cell", "clear_output", "clear_outputs", "set_kernel_spec", "stop_kernel",
+            }
             for tool in tools:
                 with self.subTest(tool=tool.name):
                     self.assertTrue(tool.description)
@@ -57,6 +59,9 @@ class NotebookStdioTests(NotebookTestCase):
                     self.assertIs(hints.open_world_hint, tool.name in {"execute_cell", "execute_cells"})
 
             tools_by_name = {tool.name: tool for tool in tools}
+            for name in ("execute_cell", "execute_cells"):
+                self.assertNotIn("python_executable", tools_by_name[name].input_schema["properties"])
+                self.assertNotIn("kernel_name", tools_by_name[name].input_schema["properties"])
             read_schema = tools_by_name["read_cells"].output_schema
             assert read_schema is not None
             read_fields = read_schema["properties"]["result"]["items"]["properties"]
@@ -90,11 +95,12 @@ class NotebookStdioTests(NotebookTestCase):
                 self.assertEqual(resource.mime_type, "application/json")
                 self.assertEqual(json.loads(resource.text), asdict(expected))
 
+            await client.call_tool("set_kernel_spec", {"path": str(self.path), "python_executable": sys.executable})
             status = await client.call_tool("kernel_status", {"path": str(self.path)})
             self.assertEqual(status.structured_content, {"alive": False, "busy": None})
             cell = await call_cell(client, "read_cell", self.path, index=0)
             executed = await client.call_tool(
-                "execute_cell", {"path": str(self.path), "index": 0, "content_hash": cell.content_hash, "python_executable": sys.executable},
+                "execute_cell", {"path": str(self.path), "index": 0, "content_hash": cell.content_hash},
             )
             assert executed.structured_content is not None
             self.assertIs(executed.structured_content["fresh_kernel"], True)
@@ -121,8 +127,9 @@ class NotebookStdioTests(NotebookTestCase):
         transport = StdioTransport(sys.executable, ["-m", "jupyter_notebook_mcp"], keep_alive=False)
         async with Client(transport) as client:
             cell = await call_cell(client, "read_cell", self.path, index=0)
+            await client.call_tool("set_kernel_spec", {"path": str(self.path), "python_executable": sys.executable})
             result = await client.call_tool("execute_cell", {
-                "path": str(self.path), "index": 0, "content_hash": cell.content_hash, "python_executable": sys.executable,
+                "path": str(self.path), "index": 0, "content_hash": cell.content_hash,
             }, timeout=15, raise_on_error=False)
             self.assertTrue(result.is_error)
             [error] = result.content
@@ -150,8 +157,9 @@ class NotebookStdioTests(NotebookTestCase):
         transport = StdioTransport(sys.executable, ["-m", "jupyter_notebook_mcp"], keep_alive=False)
         async with Client(transport) as client:
             cell = await call_cell(client, "read_cell", self.path, index=0)
+            await client.call_tool("set_kernel_spec", {"path": str(self.path), "python_executable": sys.executable})
             result = await client.call_tool("execute_cell", {
-                "path": str(self.path), "index": 0, "content_hash": cell.content_hash, "python_executable": sys.executable,
+                "path": str(self.path), "index": 0, "content_hash": cell.content_hash,
             }, timeout=10, raise_on_error=False)
             self.assertTrue(result.is_error)
             [error] = result.content
@@ -178,8 +186,9 @@ class NotebookStdioTests(NotebookTestCase):
         transport = StdioTransport(sys.executable, ["-m", "jupyter_notebook_mcp"], keep_alive=False)
         async with Client(transport) as client:
             cell = await call_cell(client, "read_cell", self.path, index=0)
+            await client.call_tool("set_kernel_spec", {"path": str(self.path), "python_executable": sys.executable})
             result = await client.call_tool("execute_cell", {
-                "path": str(self.path), "index": 0, "content_hash": cell.content_hash, "python_executable": sys.executable,
+                "path": str(self.path), "index": 0, "content_hash": cell.content_hash,
             }, timeout=20)
             assert result.structured_content is not None
             self.assertIs(result.structured_content["fresh_kernel"], True)
@@ -202,9 +211,10 @@ class NotebookStdioTests(NotebookTestCase):
         async with Client(transport) as client:
             cell = await call_cell(client, "read_cell", self.path, index=0)
             path_args = {"path": str(self.path)}
+            await client.call_tool("set_kernel_spec", {**path_args, "python_executable": sys.executable})
             async with asyncio.TaskGroup() as tasks:
                 execution = tasks.create_task(client.call_tool("execute_cell", {
-                    **path_args, "index": 0, "content_hash": cell.content_hash, "python_executable": sys.executable,
+                    **path_args, "index": 0, "content_hash": cell.content_hash,
                     "timeout": 30,
                 }, timeout=35))
                 try:

@@ -16,6 +16,7 @@ from ._notebook_store import (
     CellTarget,
     cell_output_preview,
     notebook_lock,
+    open_notebook,
     open_notebook_for_execution,
     validate_notebook_path,
 )
@@ -55,6 +56,12 @@ class ExecutedCell(CellReference):
 
 
 @dataclass(frozen=True)
+class KernelSelection:
+    python_executable: str | None
+    kernel_name: str | None
+
+
+@dataclass(frozen=True)
 class StoppedKernel:
     stopped: bool = field(metadata={"description": "True if an existing kernel was stopped."})
 
@@ -62,6 +69,27 @@ class StoppedKernel:
 @dataclass(frozen=True)
 class InterruptedKernel:
     interrupted: bool = field(metadata={"description": "True if the interrupt request was sent to the kernel."})
+
+
+async def set_kernel_spec(
+    ctx: Context, path: str, *, python_executable: str | None = None, kernel_name: str | None = None,
+) -> KernelSelection:
+    """Select the kernel for a notebook path without starting it.
+
+    Provide exactly one selection. It applies to future executions in this MCP
+    server process and survives kernel stops. Stop a live kernel before changing
+    its selection.
+
+    Args:
+        python_executable: Absolute path to a Python executable with ipykernel on the server.
+        kernel_name: Name of a Jupyter kernelspec registered on the server.
+    """
+    pool = cast(KernelPool, ctx.lifespan_context["kernels"])
+    async with open_notebook(path) as (notebook_path, _):
+        selection = await pool.set_kernel_spec(notebook_path, python_executable, kernel_name)
+    if isinstance(selection, Path):
+        return KernelSelection(str(selection), None)
+    return KernelSelection(None, selection)
 
 
 async def execute_cell(
@@ -72,7 +100,6 @@ async def execute_cell(
     cell_id: str | None = None,
     *,
     timeout: int = _DEFAULT_TIMEOUT_SECONDS,
-    python_executable: str | None = None,
 ) -> ExecutedCell:
     """Run one code cell on the notebook's kernel, save its outputs, and return a preview.
     Provide exactly one selector. `fresh_kernel` signals startup, `skipped` signals
@@ -85,12 +112,9 @@ async def execute_cell(
         index: Zero-based cell position.
         cell_id: Cell ID.
         timeout: Maximum time in seconds to wait for the execution reply.
-        python_executable: Absolute path to the client's Python on the server.
     """
     target = CellTarget(content_hash, index=index, cell_id=cell_id)
-    executed = [
-        result async for result in execute_cells(ctx, path, [target], timeout=timeout, python_executable=python_executable)
-    ]
+    executed = [result async for result in execute_cells(ctx, path, [target], timeout=timeout)]
     return executed[0]
 
 
@@ -100,7 +124,6 @@ async def execute_cells(
     targets: list[CellTarget],
     *,
     timeout: int = _DEFAULT_TIMEOUT_SECONDS,
-    python_executable: str | None = None,
     continue_on_error: bool = False,
 ) -> AsyncIterator[ExecutedCell]:
     """Run code cells in request order on one kernel. Validate all targets first and
@@ -113,7 +136,6 @@ async def execute_cells(
     Args:
         targets: Nonempty list of distinct code cells, each with one selector and its current source hash.
         timeout: Maximum time in seconds per cell to wait for the execution reply.
-        python_executable: Absolute path to the client's Python on the server.
         continue_on_error: Run later cells after a kernel-reported cell error.
     """
     if timeout <= 0:
@@ -121,7 +143,7 @@ async def execute_cells(
     async with open_notebook_for_execution(path, targets) as (notebook_path, notebook, selected):
         pool = cast(KernelPool, ctx.lifespan_context["kernels"])
         timed_out: tuple[int, NotebookNode, ExecutionTimeout] | None = None
-        async with pool.use_kernel(notebook_path, notebook, python_executable) as (client, started):
+        async with pool.use_kernel(notebook_path, notebook) as (client, started):
             client.use_notebook(notebook)
             client.timeout = timeout
             for offset, (index, cell) in enumerate(selected.items()):

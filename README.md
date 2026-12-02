@@ -87,10 +87,11 @@ Execution starts a kernel on demand and reuses it for the same notebook.
 NBClient waits up to 60 seconds for each execution reply by default and uses a
 separate five-second timeout for IOPub output. Either timeout ends the batch
 and interrupts that notebook's kernel. The server gives the interrupted cell
-five seconds to reach idle. If recovery times out, the server restarts that
-kernel and reports the loss of in-memory state. The error includes
-`kernel_reset` and a bounded preview of the timed-out cell's outputs. The
-notebook saves the collected outputs, including outputs from earlier cells.
+five seconds to reach idle. If recovery times out, the server stops that kernel
+and reports the loss of in-memory state as `kernel_reset: true`. A later
+execution can start a fresh kernel. The timeout error includes the duration,
+cell identity, recovery status, and a bounded output preview. The notebook saves
+the collected outputs, including outputs from earlier cells.
 `fresh_kernel` is true when a call starts a kernel. For `execute_cells`, that flag
 appears on the first result only. `skipped` is true for blank code cells and code cells
 tagged `skip-execution`. Their output preview comes from the saved notebook.

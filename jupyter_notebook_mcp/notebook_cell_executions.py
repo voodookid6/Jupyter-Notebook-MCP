@@ -67,7 +67,7 @@ async def execute_cell(
     Provide exactly one selector. `fresh_kernel` signals startup, `skipped` signals
     that the cell did not run, and `failed` signals a kernel-reported error.
     A timeout interrupts the kernel and includes a bounded output preview in the tool error.
-    If the interrupt also times out, the server restarts the kernel and reports the reset.
+    If the interrupt also times out, the server stops the kernel and reports the lost state.
 
     Args:
         content_hash: Current source hash.
@@ -95,7 +95,7 @@ async def execute_cells(
     """Run code cells in request order on one kernel. Validate all targets first and
     save once, including outputs collected before a failure. A timeout ends the
     batch and interrupts the kernel. If the interrupt also times out, the server
-    restarts the kernel and reports the reset. The error includes the timed-out
+    stops the kernel and reports the lost state. The error includes the timed-out
     cell's bounded output preview. Only the first result can report `fresh_kernel`.
 
     Args:
@@ -149,16 +149,11 @@ async def execute_cells(
             if error.interrupt_timed_out:
                 try:
                     await pool.stop(notebook_path)
-                    kernel_reset = True
-                    python_override = str(client.python_override) if client.python_override is not None else None
-                    async with pool.use_kernel(notebook_path, notebook, python_override):
-                        pass
-                except Exception as restart_error:
-                    recovery = f"The interrupt timed out. Kernel restart failed: {restart_error}"
-                    if kernel_reset:
-                        recovery += " The previous kernel's in-memory state was lost."
+                except Exception as stop_error:
+                    recovery = f"The interrupt timed out and kernel shutdown failed.\n{stop_error}"
                 else:
-                    recovery = "The interrupt timed out. The kernel was reset and its in-memory state was lost."
+                    kernel_reset = True
+                    recovery = "The interrupt timed out. The kernel was stopped and its in-memory state was lost."
             details = {
                 "index": index,
                 "cell_id": cell["id"],

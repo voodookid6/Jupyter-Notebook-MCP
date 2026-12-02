@@ -192,9 +192,11 @@ class NotebookExecutionTests(NotebookTestCase):
 
     async def test_execution_timeout_applies_to_each_cell(self) -> None:
         output_length = 2 * DEFAULT_MAX_OUTPUT_CHARS
+        source_only = "source-only-" + "z" * output_length
         write_notebook(
             self.path,
             source=(
+                f"# {source_only}\n"
                 "from time import sleep\n"
                 f"print('partial ' + 'x' * {output_length}, flush=True)\n"
                 "try:\n"
@@ -223,8 +225,9 @@ class NotebookExecutionTests(NotebookTestCase):
                     self.assertTrue(timed_out.is_error)
                     error = timed_out.content[0]
                     assert isinstance(error, TextContent)
-                    self.assertIn("timed out", error.text)
-                    self.assertIn("while True", error.text)
+                    self.assertIn("Cell execution timed out after 1 s.", error.text)
+                    self.assertNotIn("source-only-", error.text)
+                    self.assertNotIn("while True", error.text)
                     preview = json.loads(error.text.rsplit("\nPartial output preview:\n", 1)[1])
                     self.assertEqual((preview["index"], preview["cell_id"]), (0, slow.cell_id))
                     self.assertIs(preview["kernel_reset"], False)
@@ -390,7 +393,7 @@ class NotebookExecutionTests(NotebookTestCase):
             self.assertIs(recovered.structured_content["fresh_kernel"], False)
             self.assertEqual(recovered.structured_content["outputs"][0]["text"], "True\n")
 
-    async def test_failed_replacement_reports_lost_state_and_keeps_timeout_output(self) -> None:
+    async def test_failed_interrupt_stops_kernel_and_saves_output_without_starting_a_replacement(self) -> None:
         write_notebook(self.path, source=(
             "sentinel = True\n"
             "print('before the timeout', flush=True)\n"
@@ -411,16 +414,16 @@ class NotebookExecutionTests(NotebookTestCase):
                 await client.call_tool("execute_cell", reader_args)
 
                 with patch.object(
-                    NotebookClient, "async_start_new_kernel_client", side_effect=RuntimeError("replacement failed"),
-                ):
+                    NotebookClient, "async_start_new_kernel", side_effect=AssertionError("unexpected kernel startup"),
+                ) as start_kernel:
                     result = await client.call_tool("execute_cell", {
                         **path_arg, "index": 0, "content_hash": slow.content_hash, "timeout": 1,
                     }, raise_on_error=False)
 
+                start_kernel.assert_not_called()
                 self.assertTrue(result.is_error)
                 [error] = result.content
                 assert isinstance(error, TextContent)
-                self.assertIn("replacement failed", error.text)
                 self.assertIn("in-memory state was lost", error.text)
                 preview = json.loads(error.text.rsplit("\nPartial output preview:\n", 1)[1])
                 self.assertIs(preview["kernel_reset"], True)
@@ -473,8 +476,9 @@ class NotebookExecutionTests(NotebookTestCase):
             self.assertTrue(result.is_error)
             [error] = result.content
             assert isinstance(error, TextContent)
-            self.assertIn("Timeout waiting for IOPub output", error.text)
-            self.assertIn("The kernel was reset", error.text)
+            self.assertIn("Timeout waiting for IOPub output after 5 s.", error.text)
+            self.assertNotIn("sentinel = True", error.text)
+            self.assertIn("The kernel was stopped", error.text)
             preview = json.loads(error.text.rsplit("\nPartial output preview:\n", 1)[1])
             self.assertEqual((preview["index"], preview["cell_id"]), (0, first.cell_id))
             self.assertIs(preview["kernel_reset"], True)
@@ -486,9 +490,12 @@ class NotebookExecutionTests(NotebookTestCase):
             self.assertEqual(untouched.cell["outputs"], [])
             self.assertIsNone(untouched.cell["execution_count"])
             status = await client.call_tool("kernel_status", {"path": str(self.path)})
-            self.assertEqual(status.structured_content, {"alive": True, "busy": False})
-            recovered = await client.call_tool("execute_cell", {"path": str(self.path), **later_target})
+            self.assertEqual(status.structured_content, {"alive": False, "busy": None})
+            recovered = await client.call_tool("execute_cell", {
+                "path": str(self.path), **later_target, "python_executable": executable,
+            })
             assert recovered.structured_content is not None
+            self.assertIs(recovered.structured_content["fresh_kernel"], True)
             self.assertEqual(recovered.structured_content["outputs"][0]["text"], "False\n")
 
     async def test_idle_kernel_expires(self) -> None:

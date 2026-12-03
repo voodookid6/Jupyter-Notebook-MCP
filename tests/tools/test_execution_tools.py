@@ -80,6 +80,37 @@ class NotebookExecutionTests(NotebookTestCase):
             self.assertIs(result.structured_content["fresh_kernel"], False)
             self.assertEqual(result.structured_content["outputs"][0]["text"], "42\n")
 
+    async def test_direct_execution_keeps_saved_display_references(self) -> None:
+        write_notebook(
+            self.path,
+            source="from IPython.display import display\nsaved = display('saved before', display_id='shared')",
+        )
+        tool = mcp.add_tool(execute_code)
+        self.addCleanup(mcp.local_provider.remove_tool, tool.name)
+        async with Client(mcp) as client:
+            path_args = {"path": str(self.path)}
+            original = await call_cell(client, "read_cell", self.path, index=0)
+            await client.call_tool("execute_cell", {
+                **path_args, "index": 0, "content_hash": original.content_hash,
+            })
+
+            direct = await call_tool_as(
+                client, "execute_code", self.path, ExecutedCode,
+                code="direct = display('direct before', display_id='shared')\ndirect.update('direct after')",
+            )
+            self.assertEqual([_plain_text(output) for output in direct.outputs], ["'direct after'"])
+            saved = await call_cell(client, "read_cell", self.path, index=0, include_outputs=True)
+            self.assertEqual([_plain_text(output) for output in output_previews(saved)], ["'saved before'"])
+
+            updater = await call_tool_as(
+                client, "add_cell", self.path, CellVersion, source="saved.update('saved after')",
+            )
+            await client.call_tool("execute_cell", {
+                **path_args, "cell_id": updater.cell_id, "content_hash": updater.content_hash,
+            })
+            saved = await call_cell(client, "read_cell", self.path, index=0, include_outputs=True)
+            self.assertEqual([_plain_text(output) for output in output_previews(saved)], ["'saved after'"])
+
     async def test_execute_checks_hash_and_reuses_kernel_until_stopped(self) -> None:
         write_notebook(self.path, source="value = 42")
         async with Client(mcp) as client:

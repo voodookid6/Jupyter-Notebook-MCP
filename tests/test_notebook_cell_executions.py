@@ -311,8 +311,46 @@ class NotebookExecutionTests(NotebookTestCase):
             status = await client.call_tool("kernel_status", path_args)
             self.assertEqual(status.structured_content, {"alive": False, "busy": None})
 
+    async def test_kernel_errors_suggest_a_notebook_virtual_environment(self) -> None:
+        environ.pop("JUPYTER_NOTEBOOK_MCP_PYTHON_EXECUTABLE", None)
+        notebook_directory = self.path.resolve().parent
+        preferred = notebook_directory / ".venv" / "Scripts" / "python.exe"
+        fallback = notebook_directory / "venv" / "executables" / "python"
+        preferred.parent.mkdir(parents=True)
+        fallback.parent.mkdir(parents=True)
+        preferred.with_name("pythonw.exe").touch()
+        fallback.touch()
+
+        async with Client(mcp) as client:
+            cell = await call_cell(client, "read_cell", self.path, index=0)
+            path_arg = {"path": str(self.path)}
+            result = await client.call_tool("execute_cell", {
+                **path_arg, "index": 0, "content_hash": cell.content_hash,
+            }, raise_on_error=False)
+            self.assertTrue(result.is_error)
+            [error] = result.content
+            assert isinstance(error, TextContent)
+            self.assertIn(f'python_executable set to "{fallback}"', error.text)
+
+            preferred.touch()
+            for selector, message, suggest_venv in (
+                ({"kernelspec": {"name": "missing-test-kernel"}}, "Registered kernel not found", True),
+                ({"python_executable": str(preferred.with_name("missing.exe"))}, "Python executable not found", True),
+                ({"kernelspec": {"name": "test", "argv": []}}, "argv must contain a launch command", False),
+                ({"python_executable": str(preferred)}, "Could not run Python executable", False),
+            ):
+                with self.subTest(selector=selector):
+                    result = await client.call_tool("set_kernel_spec", {**path_arg, **selector}, raise_on_error=False)
+                    self.assertTrue(result.is_error)
+                    [error] = result.content
+                    assert isinstance(error, TextContent)
+                    self.assertIn(message, error.text)
+                    self.assertEqual("Try calling set_kernel_spec" in error.text, suggest_venv)
+                    if suggest_venv:
+                        self.assertIn(f'python_executable set to "{preferred}"', error.text)
+
     async def test_kernel_selection_rejects_python_without_ipykernel(self) -> None:
-        environment = self.directory / "empty environment"
+        environment = self.directory / ".venv"
         await asyncio.to_thread(EnvBuilder(with_pip=False).create, environment)
         python = environment / ("Scripts/python.exe" if name == "nt" else "bin/python")
         jupyter_data = self.directory / "jupyter"

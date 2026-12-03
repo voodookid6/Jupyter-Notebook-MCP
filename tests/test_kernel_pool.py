@@ -1,6 +1,7 @@
 import asyncio
 import os
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from unittest import IsolatedAsyncioTestCase
 from unittest.mock import AsyncMock, Mock, patch
 
@@ -8,7 +9,30 @@ from anyio import CancelScope
 from fastmcp.exceptions import ToolError
 from nbformat import NotebookNode
 
-from jupyter_notebook_mcp._kernel_pool import KernelPool
+from jupyter_notebook_mcp._kernel_pool import KernelPool, with_notebook_venv_hint
+
+
+def test_notebook_venv_search_stops_at_git_boundary_or_eighth_parent() -> None:
+    python_path = "Scripts/python.exe" if os.name == "nt" else "bin/python"
+    message = "No kernel selected."
+    with TemporaryDirectory() as temporary_directory:
+        outside = Path(temporary_directory)
+        repository = outside / "project"
+        notebook = repository.joinpath(*(["nested"] * 8), "test.ipynb")
+        notebook.parent.mkdir(parents=True)
+        outside_python = outside / ".venv" / python_path
+        outside_python.parent.mkdir(parents=True)
+        outside_python.touch()
+        assert with_notebook_venv_hint(notebook, message) == message
+
+        (repository / ".git").mkdir()
+        repository_python = repository / "venv" / python_path
+        repository_python.parent.mkdir(parents=True)
+        repository_python.touch()
+        assert f'python_executable set to "{repository_python}"' in with_notebook_venv_hint(notebook, message)
+
+        (notebook.parents[4] / ".git").write_text("gitdir: elsewhere\n", encoding="utf-8")
+        assert with_notebook_venv_hint(notebook, message) == message
 
 
 class KernelCleanupTests(IsolatedAsyncioTestCase):

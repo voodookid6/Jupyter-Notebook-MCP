@@ -2,9 +2,10 @@ import asyncio
 import logging
 import re
 from collections.abc import AsyncGenerator
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from copy import deepcopy
 from dataclasses import asdict, dataclass, field
+from itertools import chain
 from math import isfinite
 from os import close, getenv
 from pathlib import Path
@@ -35,6 +36,7 @@ from ._notebook_store import cell_identifier, cell_source, notebook_cells
 _logger = logging.getLogger(__name__)
 _PYTHON_SETTING = "JUPYTER_NOTEBOOK_MCP_PYTHON_EXECUTABLE"
 _MAX_KERNELS_SETTING = "JUPYTER_NOTEBOOK_MCP_MAX_KERNELS"
+_MAX_VENV_PARENT_DIRECTORIES = 8
 _PYTHON_CHECK_TIMEOUT_SECONDS = 10
 _PYTHON_LAUNCHER = re.compile(r"(?:pythonw?|pypy)(?:[0-9]+(?:\.[0-9]+)?)?(?:\.exe)?", re.IGNORECASE)
 _IPYKERNEL_MISSING = 3
@@ -90,6 +92,10 @@ class KernelCellTimeout(CellTimeoutError):
         self.interrupt_timed_out = interrupt_timed_out
 
 
+class KernelLookupError(ValueError):
+    pass
+
+
 class _KernelSpecManager(KernelSpecManager):
     def __init__(self, spec: JupyterKernelSpec) -> None:
         super().__init__()
@@ -101,10 +107,26 @@ class _KernelSpecManager(KernelSpecManager):
 
 def _python_path(value: str) -> Path:
     path = Path(value).expanduser()
-    if not path.is_absolute() or not path.is_file():
+    if not path.is_absolute():
         raise ValueError("python_executable must be an absolute path to a Python executable on the server")
+    if not path.is_file():
+        raise KernelLookupError(f'Python executable not found on the server: "{path}"')
     # A virtual environment's executable can be a symlink to its base Python.
     return path
+
+
+def with_notebook_venv_hint(path: Path, message: str) -> str:
+    for directory in path.parents[:_MAX_VENV_PARENT_DIRECTORIES + 1]:
+        for name in (".venv", "venv"):
+            environment = directory / name
+            with suppress(OSError):
+                for python in chain(environment.glob("*/python"), environment.glob("*/python.exe")):
+                    if python.is_file():
+                        return f'{message}\nTry calling set_kernel_spec with python_executable set to "{python}".'
+        with suppress(OSError):
+            if (directory / ".git").exists():
+                break
+    return message
 
 
 async def _check_python_kernel(
@@ -145,9 +167,9 @@ def _registered_manager(kernel_name: str) -> AsyncKernelManager:
     try:
         spec = manager.kernel_spec
     except NoSuchKernel as error:
-        raise ValueError(f"Registered kernel not found: {kernel_name!r}") from error
+        raise KernelLookupError(f"Registered kernel not found: {kernel_name!r}") from error
     if spec is None or not spec.argv:
-        raise ValueError(f"Registered kernel has no launch command: {kernel_name!r}")
+        raise KernelLookupError(f"Registered kernel has no launch command: {kernel_name!r}")
     return manager
 
 
@@ -201,7 +223,7 @@ def _selected_manager(selection: Path | KernelSpecInput) -> AsyncKernelManager:
     return AsyncKernelManager(kernel_name=spec.name, kernel_spec_manager=_KernelSpecManager(spec))
 
 
-def _make_manager(notebook: NotebookNode, selection: Path | KernelSpecInput | None) -> AsyncKernelManager:
+def _make_manager(path: Path, notebook: NotebookNode, selection: Path | KernelSpecInput | None) -> AsyncKernelManager:
     if selection is not None:
         return _selected_manager(selection)
 
@@ -221,10 +243,11 @@ def _make_manager(notebook: NotebookNode, selection: Path | KernelSpecInput | No
                 same_directory = launcher.parent.resolve() == server_python.parent.resolve()
                 if not same_directory or launcher.resolve() != server_python.resolve():
                     return manager
-    raise ValueError(
+    raise ValueError(with_notebook_venv_hint(
+        path,
         f"Use set_kernel_spec or set {_PYTHON_SETTING}, or select a registered notebook "
-        "kernel with an absolute executable outside the MCP server environment."
-    )
+        "kernel with an absolute executable outside the MCP server environment.",
+    ))
 
 
 class _NotebookClient(NotebookClient):
@@ -483,7 +506,7 @@ class KernelPool:
                     f"Kernel limit reached ({self._max_kernels}). "
                     "Use stop_kernel on another notebook to free a slot, then retry."
                 )
-            manager = _make_manager(notebook, selection)
+            manager = _make_manager(path, notebook, selection)
             client = _NotebookClient(notebook, manager)
             stderr = KernelStderr()
             kernel = _Kernel(manager, client, stderr)

@@ -13,9 +13,11 @@ from ._kernel_pool import (
     InterruptedKernel,
     KernelCellTimeout,
     KernelInfo,
+    KernelLookupError,
     KernelPool,
     KernelSpecInput,
     KernelStatus,
+    with_notebook_venv_hint,
 )
 from ._notebook_store import (
     CellOutputPreview,
@@ -102,6 +104,8 @@ async def set_kernel_spec(
     async with open_notebook(path) as (notebook_path, _):
         try:
             selection = await pool.set_kernel_spec(notebook_path, python_executable, kernelspec)
+        except KernelLookupError as error:
+            raise ToolError(with_notebook_venv_hint(notebook_path, str(error))) from error
         except ValueError as error:
             raise ToolError(str(error)) from error
     if isinstance(selection, Path):

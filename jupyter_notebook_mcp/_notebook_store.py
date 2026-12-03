@@ -7,7 +7,7 @@ from copy import deepcopy
 from dataclasses import dataclass, field
 from hashlib import blake2s
 from json import JSONEncoder, dumps
-from os import fstat
+from os import fstat, fsync
 from pathlib import Path
 from shutil import copymode
 from tempfile import NamedTemporaryFile
@@ -155,6 +155,8 @@ def _save_notebook(path: Path, notebook: NotebookNode, original_mtime_ns: int | 
         ) as stream:
             temp_path = Path(stream.name)
             notebook_format.write(notebook, stream)
+            stream.flush()
+            fsync(stream.fileno())
         if original_mtime_ns is None:
             # Publish the completed file atomically, failing if the name already exists.
             try:

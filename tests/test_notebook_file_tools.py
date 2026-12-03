@@ -895,6 +895,27 @@ class NotebookFileToolTests(NotebookTestCase):
             saved = await call_cell(client, "read_cell", self.path, index=0)
             self.assertEqual(saved.content_hash, winner.structured_content["content_hash"])
 
+    async def test_edit_preserves_notebook_when_fsync_fails(self) -> None:
+        original_contents = self.path.read_bytes()
+        original_paths = set(self.directory.iterdir())
+
+        async with Client(mcp) as client:
+            original = await call_cell(client, "read_cell", self.path, index=0)
+            with patch("jupyter_notebook_mcp._notebook_store.fsync", side_effect=OSError("sync failed")) as sync:
+                result = await client.call_tool(
+                    "edit_cell",
+                    {
+                        "path": str(self.path), "index": 0, "source": "print(2)",
+                        "content_hash": original.content_hash,
+                    },
+                    raise_on_error=False,
+                )
+
+        sync.assert_called_once()
+        self.assertTrue(result.is_error)
+        self.assertEqual(self.path.read_bytes(), original_contents)
+        self.assertEqual(set(self.directory.iterdir()), original_paths)
+
     async def test_edit_preserves_an_external_save_after_loading(self) -> None:
         external_path = self.directory / "external.ipynb"
         write_notebook(external_path, output="rerun\n", execution_count=2)

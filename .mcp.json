@@ -1,0 +1,9 @@
+{
+	"mcpServers": {
+		"my-mcp-server": {
+			"type": "stdio",
+			"command": "C:\\Users\\shovala\\AppData\\Local\\Programs\\Python\\Python314\\python.exe",
+			"args": ["-P", "-m", "jupyter_notebook_mcp", "--allow-direct-execute", "--allow-media-tools"]
+		}
+	}
+}

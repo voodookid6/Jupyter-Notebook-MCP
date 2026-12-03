@@ -59,8 +59,12 @@ class CellReference:
 
 @dataclass(frozen=True)
 class CellVersion(CellReference):
-    content_hash: str = field(metadata={"description": "Source hash to pass when changing or executing this cell."})
-
+    content_hash: str = field(metadata={
+        "description": (
+            "Hash of the current cell source. Changes when the source changes. "
+            "Pass the latest returned hash when changing or executing this cell."
+        ),
+    })
 
 @dataclass(frozen=True)
 class CellTarget:

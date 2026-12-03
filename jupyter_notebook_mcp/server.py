@@ -48,8 +48,10 @@ for the notebook structure or search_cells to locate specific text. Use read_cel
 or read_cells to inspect the full source of relevant cells.
 
 Prefer cell IDs when positions may change. Pass the latest source content_hash
-when editing, moving, removing, clearing outputs, or executing a cell. If the
-hash is stale, reread the cell before retrying. edit_cell replaces the full source.
+when editing, moving, removing, clearing outputs, or executing a cell.
+The content_hash changes when the source changes; use the hash returned by
+edit_cell for subsequent operations without rereading the cell.
+If the hash is stale, reread the cell before retrying. edit_cell replaces the full source.
 
 Use set_kernel_spec once per notebook path to choose a Python executable or
 Jupyter kernelspec if needed. Supply only its name for a registered kernel, or

@@ -59,6 +59,12 @@ For Claude Code, Codex, or Gemini CLI, the client's command must be on your `PAT
 
 For another MCP client or manual setup, run `jupyter-notebook-mcp-install mcp-json` and use the printed `command` and `args` to add a stdio server. For Cursor or Claude Desktop, add `--config PATH` to the installer command if you use a custom config file. Reopen your client after registering.
 
+### Limit notebook kernels
+
+The default is 20 kernels per server. To change it, set `JUPYTER_NOTEBOOK_MCP_MAX_KERNELS` to a positive integer in the server's `env` and restart the MCP client. The limit includes kernels that are starting, idle, or shutting down.
+
+At the limit, notebooks can still reuse their existing kernels. Starting another kernel returns an error. Use `stop_kernel` or wait for an idle kernel to shut down, then retry.
+
 ### Allow direct code execution
 
 Direct execution lets the agent run code in the notebook's kernel without adding a cell. A less capable model may use it for essential steps it should save as cells, leaving the finished notebook incomplete and hard to rerun.

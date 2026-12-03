@@ -12,6 +12,7 @@ from sys import executable
 from time import monotonic
 
 from anyio import fail_after, run_process
+from fastmcp.exceptions import ToolError
 from fastmcp.server.lifespan import lifespan
 from jupyter_client.asynchronous.client import AsyncKernelClient
 from jupyter_client.kernelspec import KernelSpec, KernelSpecManager, NoSuchKernel
@@ -28,6 +29,7 @@ from ._notebook_store import cell_identifier, cell_source, notebook_cells
 
 _logger = logging.getLogger(__name__)
 _PYTHON_SETTING = "JUPYTER_NOTEBOOK_MCP_PYTHON_EXECUTABLE"
+_MAX_KERNELS_SETTING = "JUPYTER_NOTEBOOK_MCP_MAX_KERNELS"
 _PYTHON_CHECK_TIMEOUT_SECONDS = 10
 # Like ipykernel_launcher, keep the notebook directory off the default import path during startup.
 _PYTHON_CHECK = """\
@@ -356,6 +358,12 @@ class KernelPool:
         self._idle_timeout = float(getenv(setting, "1800"))
         if not isfinite(self._idle_timeout) or self._idle_timeout <= 0:
             raise ValueError(f"{setting} must be a positive number of seconds")
+        try:
+            self._max_kernels = int(getenv(_MAX_KERNELS_SETTING, "20"))
+        except ValueError as error:
+            raise ValueError(f"{_MAX_KERNELS_SETTING} must be a positive integer") from error
+        if self._max_kernels <= 0:
+            raise ValueError(f"{_MAX_KERNELS_SETTING} must be a positive integer")
         self._kernels: dict[Path, _Kernel] = {}
         self._selections: dict[Path, Path | str] = {}
         self._idle_tasks = idle_tasks
@@ -398,10 +406,16 @@ class KernelPool:
             selection = _python_path(configured)
         retries = 0
         while True:
+            if len(self._kernels) >= self._max_kernels:
+                raise ToolError(
+                    f"Kernel limit reached ({self._max_kernels}). "
+                    "Use stop_kernel on another notebook to free a slot, then retry."
+                )
             manager = _make_manager(notebook, selection)
             client = _NotebookClient(notebook, manager)
             stderr = KernelStderr()
             kernel = _Kernel(manager, client, stderr)
+            # Reserve the slot before startup yields to another notebook.
             self._kernels[path] = kernel
             try:
                 writer = await stderr.open()

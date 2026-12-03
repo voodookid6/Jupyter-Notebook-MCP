@@ -5,6 +5,7 @@ from unittest import IsolatedAsyncioTestCase
 from unittest.mock import AsyncMock, Mock, patch
 
 from anyio import CancelScope
+from fastmcp.exceptions import ToolError
 from nbformat import NotebookNode
 
 from jupyter_notebook_mcp._kernel_pool import KernelPool
@@ -31,6 +32,77 @@ class KernelCleanupTests(IsolatedAsyncioTestCase):
             "jupyter_notebook_mcp._kernel_pool._NotebookClient",
             return_value=self.client,
         ))
+
+    def test_kernel_limit_requires_a_positive_integer(self) -> None:
+        for value in ("", "0", "-1", "1.5", "unlimited"):
+            with (
+                self.subTest(value=value),
+                patch.dict("os.environ", {"JUPYTER_NOTEBOOK_MCP_MAX_KERNELS": value}),
+                self.assertRaisesRegex(ValueError, "JUPYTER_NOTEBOOK_MCP_MAX_KERNELS must be a positive integer"),
+            ):
+                KernelPool(asyncio.TaskGroup())
+
+    async def test_default_kernel_limit_is_twenty(self) -> None:
+        with patch.dict(os.environ):
+            os.environ.pop("JUPYTER_NOTEBOOK_MCP_MAX_KERNELS", None)
+            async with asyncio.TaskGroup() as tasks:
+                pool = KernelPool(tasks)
+                try:
+                    for index in range(20):
+                        async with pool.use_kernel(Path(f"notebook-{index}.ipynb"), self.notebook):
+                            pass
+                    with self.assertRaisesRegex(ToolError, r"Kernel limit reached \(20\)"):
+                        async with pool.use_kernel(self.path, self.notebook):
+                            self.fail("The 21st kernel should exceed the default limit")
+                finally:
+                    await pool.close()
+
+    async def test_kernel_limit_counts_startup_and_shutdown_and_allows_reuse(self) -> None:
+        other = Path("other.ipynb")
+        starting = asyncio.Event()
+        finish_start = asyncio.Event()
+        stopping = asyncio.Event()
+        finish_stop = asyncio.Event()
+
+        async def start(**_: object) -> None:
+            starting.set()
+            await finish_start.wait()
+
+        async def shutdown(*, now: bool) -> None:
+            stopping.set()
+            await finish_stop.wait()
+
+        self.client.async_start_new_kernel.side_effect = start
+        self.manager.shutdown_kernel.side_effect = shutdown
+        with patch.dict("os.environ", {"JUPYTER_NOTEBOOK_MCP_MAX_KERNELS": "1"}):
+            async with asyncio.TaskGroup() as tasks:
+                pool = KernelPool(tasks)
+
+                async def use(path: Path) -> bool:
+                    async with pool.use_kernel(path, self.notebook) as (_, fresh):
+                        return fresh
+
+                try:
+                    startup = tasks.create_task(use(self.path))
+                    await asyncio.wait_for(starting.wait(), timeout=5)
+                    with self.assertRaisesRegex(ToolError, r"Kernel limit reached \(1\).+stop_kernel"):
+                        await use(other)
+                    finish_start.set()
+                    self.assertTrue(await startup)
+                    self.assertFalse(await use(self.path))
+
+                    shutdown_task = tasks.create_task(pool.stop(self.path))
+                    await asyncio.wait_for(stopping.wait(), timeout=5)
+                    with self.assertRaisesRegex(ToolError, r"Kernel limit reached \(1\)"):
+                        await use(other)
+                    self.make_manager.assert_called_once()
+                    finish_stop.set()
+                    self.assertTrue(await shutdown_task)
+                    self.assertTrue(await use(other))
+                finally:
+                    finish_start.set()
+                    finish_stop.set()
+                    await pool.close()
 
     async def test_failed_shutdown_is_retried_before_starting_a_new_kernel(self) -> None:
         self.manager.shutdown_kernel.side_effect = [RuntimeError("shutdown failed"), None, None]

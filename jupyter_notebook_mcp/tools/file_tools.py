@@ -2,23 +2,22 @@ from base64 import b64decode, b64encode
 from dataclasses import dataclass, field
 from difflib import unified_diff
 from io import StringIO
+from pathlib import Path
 from typing import Literal
+from urllib.parse import quote
 
 from fastmcp.tools import ToolResult
 from markdown_it import MarkdownIt
 from mcp.types import AudioContent, ImageContent, TextContent
+from nbformat import NotebookNode
 
-from ._notebook_store import (
-    DEFAULT_MAX_OUTPUT_CHARS,
+from ..notebook_data.file_store import (
+    CELL_URI_TEMPLATE,
     CellTarget,
     CellType,
     CellVersion,
-    ReadCellOutput,
-    ReadCellResult,
     cell_identifier,
     cell_index,
-    cell_output_at,
-    cell_output_page,
     cell_source,
     cell_version,
     checked_cell_index,
@@ -26,7 +25,15 @@ from ._notebook_store import (
     create_notebook_file,
     notebook_format,
     open_cells,
-    read_cell_result,
+)
+from ..notebook_data.output_formatting import (
+    DEFAULT_MAX_OUTPUT_CHARS,
+    CellOutputPreview,
+    ReadCellOutput,
+    cell_output_at,
+    cell_output_page,
+    cell_output_preview,
+    cell_outputs,
     saved_audio_data,
 )
 
@@ -58,6 +65,23 @@ class NotebookOverview:
         "description": "At most one entry per Markdown cell, for its first top-level heading. Entries are in notebook order.",
     })
     description: str | None = field(metadata={"description": "Full source of cell 0 if it is Markdown, otherwise null."})
+
+
+@dataclass(frozen=True)
+class ReadCellResult(CellVersion):
+    cell_type: CellType
+    cell: dict[str, object] = field(metadata={"description": "Cell data with full source and any requested output previews."})
+    uri: str = field(metadata={"description": "MCP resource URI for this cell."})
+    outputs_truncated: bool = field(
+        default=False, metadata={"description": "True if the preview budget clipped or omitted an output."},
+    )
+    output_indices: list[int] = field(
+        default_factory=list, metadata={"description": "Original zero-based index of each entry in cell.outputs, in preview order."},
+    )
+    output_count: int = field(default=0, metadata={"description": "Total number of saved outputs, including omitted outputs."})
+    outputs_filtered: bool = field(
+        default=False, metadata={"description": "True if the preview deliberately omitted MIME payloads or other output data."},
+    )
 
 
 @dataclass(frozen=True)
@@ -113,6 +137,32 @@ async def notebook_overview(path: str) -> NotebookOverview:
         return NotebookOverview(len(cells), headings, description)
 
 
+def _read_cell_result(
+    path: Path,
+    index: int,
+    cell: NotebookNode,
+    *,
+    include_outputs: bool = False,
+    max_output_chars: int = DEFAULT_MAX_OUTPUT_CHARS,
+) -> ReadCellResult:
+    version = cell_version(index, cell)
+    data: dict[str, object] = dict(cell)
+    data.pop("attachments", None)
+    if include_outputs and "outputs" in data:
+        preview = cell_output_preview(cell, max_output_chars)
+        data["outputs"] = preview.outputs
+    else:
+        data.pop("outputs", None)
+        preview = CellOutputPreview([], [], len(cell_outputs(cell)))
+    uri = CELL_URI_TEMPLATE.format(path=quote(str(path), safe=""), cell_id=quote(version.cell_id, safe=""))
+    cell_type: CellType = cell["cell_type"]
+    return ReadCellResult(
+        index, version.cell_id, version.content_hash, cell_type, data, uri,
+        outputs_truncated=preview.outputs_truncated, output_indices=preview.output_indices,
+        output_count=preview.output_count, outputs_filtered=preview.outputs_filtered,
+    )
+
+
 async def read_cell(
     path: str,
     index: int | None = None,
@@ -133,7 +183,7 @@ async def read_cell(
         raise ValueError("max_output_chars must be at least 2")
     async with open_cells(path) as (notebook_path, cells):
         position = cell_index(cells, index, cell_id)
-        return read_cell_result(
+        return _read_cell_result(
             notebook_path, position, cells[position],
             include_outputs=include_outputs, max_output_chars=max_output_chars
         )
@@ -161,7 +211,7 @@ async def read_cells(
         else:
             positions = [cell_index(cells, None, cell_id) for cell_id in (cell_ids or [])]
         return [
-            read_cell_result(notebook_path, position, cells[position], include_outputs=include_outputs)
+            _read_cell_result(notebook_path, position, cells[position], include_outputs=include_outputs)
             for position in positions
         ]
 

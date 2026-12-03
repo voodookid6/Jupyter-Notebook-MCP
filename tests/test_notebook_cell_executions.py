@@ -16,14 +16,17 @@ from mcp.types import AudioContent, TextContent
 from nbclient import NotebookClient
 from nbformat import NotebookNode
 
-from jupyter_notebook_mcp._notebook_store import DEFAULT_MAX_OUTPUT_CHARS, CellVersion
-from jupyter_notebook_mcp.notebook_cell_executions import (
+from jupyter_notebook_mcp.notebook_data.file_store import CellVersion
+from jupyter_notebook_mcp.notebook_data.output_formatting import (
+    DEFAULT_MAX_OUTPUT_CHARS,
+)
+from jupyter_notebook_mcp.server import mcp
+from jupyter_notebook_mcp.tools.execution_tools import (
     ExecutedCell,
     ExecutedCode,
     execute_code,
 )
-from jupyter_notebook_mcp.notebook_file_tools import EditedCell
-from jupyter_notebook_mcp.server import mcp
+from jupyter_notebook_mcp.tools.file_tools import EditedCell
 from tests._support import (
     NotebookTestCase,
     call_cell,
@@ -670,7 +673,7 @@ class NotebookExecutionTests(NotebookTestCase):
         before = self.path.read_bytes()
         async with Client(mcp) as client:
             cell = await call_cell(client, "read_cell", self.path, index=0)
-            with patch("jupyter_notebook_mcp._notebook_store._save_notebook", side_effect=OSError("disk is full")):
+            with patch("jupyter_notebook_mcp.notebook_data.file_store._save_notebook", side_effect=OSError("disk is full")):
                 result = await client.call_tool("execute_cell", {
                     "path": str(self.path), "cell_id": cell.cell_id, "content_hash": cell.content_hash, "timeout": 1,
                 }, raise_on_error=False)
@@ -707,7 +710,7 @@ class NotebookExecutionTests(NotebookTestCase):
             other_cell = await call_cell(client, "read_cell", other, index=0)
             other_args = {"path": str(other), "index": 0, "content_hash": other_cell.content_hash}
             await client.call_tool("execute_cell", other_args)
-            with patch("jupyter_notebook_mcp._kernel_pool._INTERRUPT_TIMEOUT_SECONDS", 3):
+            with patch("jupyter_notebook_mcp.kernel_management.kernel_client._INTERRUPT_TIMEOUT_SECONDS", 3):
                 async with asyncio.TaskGroup() as tasks:
                     timed_out = tasks.create_task(client.call_tool("execute_cell", {
                         "path": str(self.path), "index": 0, "content_hash": cell.content_hash, "timeout": 1,
@@ -798,7 +801,7 @@ class NotebookExecutionTests(NotebookTestCase):
                 patch.object(NotebookClient, "process_message", new=defer_idle),
                 patch.object(AsyncKernelClient, "get_iopub_msg", new=deliver_pending),
                 patch.object(AsyncKernelManager, "interrupt_kernel", new_callable=AsyncMock) as interrupt,
-                patch("jupyter_notebook_mcp._kernel_pool._INTERRUPT_TIMEOUT_SECONDS", 1),
+                patch("jupyter_notebook_mcp.kernel_management.kernel_client._INTERRUPT_TIMEOUT_SECONDS", 1),
             ):
                 result = await client.call_tool("execute_cell", {
                     **path_arg, "index": 0, "content_hash": cell.content_hash,
@@ -838,7 +841,7 @@ class NotebookExecutionTests(NotebookTestCase):
             "        pass"
         ))
         path_arg = {"path": str(self.path)}
-        with patch("jupyter_notebook_mcp._kernel_pool._INTERRUPT_TIMEOUT_SECONDS", 1):
+        with patch("jupyter_notebook_mcp.kernel_management.kernel_client._INTERRUPT_TIMEOUT_SECONDS", 1):
             async with Client(mcp) as client:
                 slow = await call_cell(client, "read_cell", self.path, index=0)
                 reader = await call_tool_as(client, "add_cell", self.path, CellVersion, source="print('sentinel' in globals())")
@@ -905,7 +908,7 @@ class NotebookExecutionTests(NotebookTestCase):
             }
             with (
                 patch.object(NotebookClient, "process_message", new=drop_idle),
-                patch("jupyter_notebook_mcp._kernel_pool._INTERRUPT_TIMEOUT_SECONDS", 1),
+                patch("jupyter_notebook_mcp.kernel_management.kernel_client._INTERRUPT_TIMEOUT_SECONDS", 1),
             ):
                 result = await client.call_tool("execute_cells", args, raise_on_error=False)
 

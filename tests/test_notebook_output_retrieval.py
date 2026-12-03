@@ -2,7 +2,9 @@ import json
 
 from fastmcp import Client
 
-from jupyter_notebook_mcp._notebook_store import DEFAULT_MAX_OUTPUT_CHARS
+from jupyter_notebook_mcp.notebook_data.output_formatting import (
+    DEFAULT_MAX_OUTPUT_CHARS,
+)
 from jupyter_notebook_mcp.server import mcp
 from tests._support import NotebookTestCase, call_cell, output_previews, write_notebook
 

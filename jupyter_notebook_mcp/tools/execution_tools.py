@@ -9,27 +9,24 @@ from fastmcp.exceptions import ToolError
 from nbclient.exceptions import CellExecutionError
 from nbformat import NotebookNode
 
-from ._kernel_pool import (
-    InterruptedKernel,
-    KernelCellTimeout,
+from ..kernel_management.kernel_client import InterruptedKernel, KernelCellTimeout
+from ..kernel_management.kernel_pool import KernelPool, KernelStatus
+from ..kernel_management.kernel_specs import (
     KernelInfo,
     KernelLookupError,
-    KernelPool,
     KernelSpecInput,
-    KernelStatus,
     with_notebook_venv_hint,
 )
-from ._notebook_store import (
-    CellOutputPreview,
+from ..notebook_data.file_store import (
     CellReference,
     CellTarget,
     cell_identifier,
-    cell_output_preview,
     notebook_lock,
     open_notebook,
     open_notebook_for_execution,
     validate_notebook_path,
 )
+from ..notebook_data.output_formatting import CellOutputPreview, cell_output_preview
 
 _DEFAULT_TIMEOUT_SECONDS = 60
 

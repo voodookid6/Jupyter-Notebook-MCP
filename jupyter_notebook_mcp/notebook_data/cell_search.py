@@ -16,15 +16,17 @@ from typing import TypedDict, cast
 from anyio.to_thread import run_sync
 from nbformat import NotebookNode
 
-from ._async_utils import wait_for_task
-from ._notebook_store import (
+from .._async_utils import wait_for_task
+from .file_store import (
     cell_identifier,
     cell_index,
-    cell_outputs,
     cell_source,
-    error_output_text,
     notebook_lock,
     open_cells,
+)
+from .output_formatting import (
+    cell_outputs,
+    error_output_text,
     textual_output_mime,
     textual_output_mime_types,
 )
@@ -179,7 +181,7 @@ async def search_cells(
 async def _run_search(request: bytes) -> _SearchSuccess | _SearchError:
     # A backtracking regex can hold the GIL, so a worker thread cannot isolate it.
     process = await create_subprocess_exec(
-        executable, "-m", "jupyter_notebook_mcp._cell_search",
+        executable, "-m", "jupyter_notebook_mcp.notebook_data.cell_search",
         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
         creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
     )

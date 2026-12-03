@@ -10,9 +10,8 @@ from fastmcp import Client
 from mcp.types import AudioContent, ImageContent, TextContent
 from nbformat import NotebookNode
 
-from jupyter_notebook_mcp import _cell_search
-from jupyter_notebook_mcp._notebook_store import (
-    DEFAULT_MAX_OUTPUT_CHARS,
+from jupyter_notebook_mcp.notebook_data import cell_search
+from jupyter_notebook_mcp.notebook_data.file_store import (
     CellTarget,
     CellVersion,
     NotebookWriter,
@@ -21,13 +20,16 @@ from jupyter_notebook_mcp._notebook_store import (
     notebook_lock,
     open_notebook_for_execution,
 )
-from jupyter_notebook_mcp.notebook_file_tools import (
+from jupyter_notebook_mcp.notebook_data.output_formatting import (
+    DEFAULT_MAX_OUTPUT_CHARS,
+)
+from jupyter_notebook_mcp.server import mcp
+from jupyter_notebook_mcp.tools.file_tools import (
     EditedCell,
     MovedCell,
     clear_output,
     read_cell,
 )
-from jupyter_notebook_mcp.server import mcp
 from tests._support import (
     NotebookTestCase,
     call_cell,
@@ -181,7 +183,7 @@ class NotebookFileToolTests(NotebookTestCase):
     async def test_search_pagination_reuses_checkpoint_until_notebook_changes(self) -> None:
         write_notebook(self.path, source="needle first\nneedle second\nneedle third")
         args = {"path": str(self.path), "query": "needle", "limit": 1}
-        run = self.enterContext(patch.object(_cell_search, "_run_search", wraps=_cell_search._run_search))
+        run = self.enterContext(patch.object(cell_search, "_run_search", wraps=cell_search._run_search))
         async with Client(mcp) as client:
             uncached = await client.call_tool("search_cells", {**args, "offset": 1}, raise_on_error=False)
             self.assertTrue(uncached.is_error)
@@ -224,16 +226,16 @@ class NotebookFileToolTests(NotebookTestCase):
     async def test_search_pagination_rejects_an_external_write_during_search(self) -> None:
         write_notebook(self.path, source="needle first\nneedle second\nneedle third")
         args = {"path": str(self.path), "query": "needle", "limit": 1}
-        run_search = _cell_search._run_search
+        run_search = cell_search._run_search
 
-        async def write_before_worker_reads(request: bytes) -> _cell_search._SearchSuccess | _cell_search._SearchError:
+        async def write_before_worker_reads(request: bytes) -> cell_search._SearchSuccess | cell_search._SearchError:
             write_notebook(self.path, source="needle new first\nneedle new second\nneedle new third")
             return await run_search(request)
 
         async with Client(mcp) as client:
             first = await client.call_tool("search_cells", args)
             assert first.structured_content is not None
-            with patch.object(_cell_search, "_run_search", side_effect=write_before_worker_reads):
+            with patch.object(cell_search, "_run_search", side_effect=write_before_worker_reads):
                 continued = await client.call_tool(
                     "search_cells", {**args, "offset": first.structured_content["next_offset"]},
                     raise_on_error=False,
@@ -246,10 +248,10 @@ class NotebookFileToolTests(NotebookTestCase):
 
     async def test_search_worker_only_matches_lines_after_the_checkpoint(self) -> None:
         write_notebook(self.path, source="needle first\nno hit\nneedle second\nalso no hit\nneedle third")
-        checkpoint = _cell_search.CellSearchMatch(0, "existing", 3, "needle second", None, False)
-        pattern = Mock(wraps=_cell_search.re.compile("needle"))
-        with patch.object(_cell_search, "re", Mock(compile=Mock(return_value=pattern))):
-            page, next_match = await _cell_search._search_saved_notebook(
+        checkpoint = cell_search.CellSearchMatch(0, "existing", 3, "needle second", None, False)
+        pattern = Mock(wraps=cell_search.re.compile("needle"))
+        with patch.object(cell_search, "re", Mock(compile=Mock(return_value=pattern))):
+            page, next_match = await cell_search._search_saved_notebook(
                 str(self.path), "needle", indices=None, cell_ids=None, search_outputs=False,
                 limit=1, offset=1, regex=True, case_sensitive=True, resume=checkpoint,
             )
@@ -257,7 +259,7 @@ class NotebookFileToolTests(NotebookTestCase):
         self.assertEqual(pattern.search.call_args_list, [call("also no hit"), call("needle third")])
         self.assertEqual(page.matches, [checkpoint])
         self.assertEqual(page.next_offset, 2)
-        self.assertEqual(next_match, _cell_search.CellSearchMatch(0, "existing", 5, "needle third", None, False))
+        self.assertEqual(next_match, cell_search.CellSearchMatch(0, "existing", 5, "needle third", None, False))
 
     async def test_slow_search_holds_its_notebook_lock_and_leaves_other_notebooks_responsive(self) -> None:
         write_notebook(self.path, source="a" * 28 + "!")
@@ -275,11 +277,11 @@ class NotebookFileToolTests(NotebookTestCase):
 
         async with Client(mcp) as client:
             with (
-                patch.object(_cell_search, "_SEARCH_TIMEOUT_SECONDS", 2),
-                patch.object(_cell_search, "create_subprocess_exec", side_effect=start_worker),
+                patch.object(cell_search, "_SEARCH_TIMEOUT_SECONDS", 2),
+                patch.object(cell_search, "create_subprocess_exec", side_effect=start_worker),
             ):
                 async with asyncio.TaskGroup() as tasks:
-                    search = tasks.create_task(client.call_tool(
+                    search_task = tasks.create_task(client.call_tool(
                         "search_cells",
                         {"path": str(self.path), "query": r"^(a+)+$", "regex": True},
                         raise_on_error=False,
@@ -290,11 +292,11 @@ class NotebookFileToolTests(NotebookTestCase):
                     other_cell = await asyncio.wait_for(call_cell(client, "read_cell", other_path, index=0), timeout=1.5)
                     self.assertEqual(other_cell.cell_id, "existing")
                     self.assertFalse(same_notebook.done())
-                    self.assertFalse(search.done())
+                    self.assertFalse(search_task.done())
 
             self.assertFalse(lock.locked())
             self.assertEqual(same_notebook.result().cell_id, "existing")
-            result = search.result()
+            result = search_task.result()
             self.assertTrue(result.is_error)
             [error] = result.content
             assert isinstance(error, TextContent)
@@ -310,7 +312,7 @@ class NotebookFileToolTests(NotebookTestCase):
             )
 
         async with Client(mcp) as client:
-            with patch.object(_cell_search, "create_subprocess_exec", side_effect=fail_worker):
+            with patch.object(cell_search, "create_subprocess_exec", side_effect=fail_worker):
                 result = await client.call_tool(
                     "search_cells", {"path": str(self.path), "query": "print"}, raise_on_error=False,
                 )
@@ -932,7 +934,7 @@ class NotebookFileToolTests(NotebookTestCase):
 
         async with Client(mcp) as client:
             original = await call_cell(client, "read_cell", self.path, index=0)
-            with patch("jupyter_notebook_mcp._notebook_store.fsync", side_effect=OSError("sync failed")) as sync:
+            with patch("jupyter_notebook_mcp.notebook_data.file_store.fsync", side_effect=OSError("sync failed")) as sync:
                 result = await client.call_tool(
                     "edit_cell",
                     {

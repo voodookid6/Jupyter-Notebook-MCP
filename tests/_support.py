@@ -9,7 +9,7 @@ from unittest.mock import patch
 from fastmcp import Client
 from fastmcp.client.transports import ClientTransport, StdioTransport
 
-from jupyter_notebook_mcp._notebook_store import ReadCellResult
+from jupyter_notebook_mcp.tools.file_tools import ReadCellResult
 
 Transport = TypeVar("Transport", bound=ClientTransport)
 ResultT = TypeVar("ResultT", bound=object)

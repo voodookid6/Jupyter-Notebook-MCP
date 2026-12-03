@@ -10,10 +10,10 @@ from fastmcp.server.middleware import CallNext, Middleware, MiddlewareContext
 from fastmcp.tools import Tool, ToolResult
 from mcp.types import CallToolRequestParams, ToolAnnotations
 
-from ._cell_search import search_cells
-from ._kernel_pool import kernel_lifespan
-from ._notebook_store import CELL_URI_TEMPLATE
-from .notebook_cell_executions import (
+from .kernel_management.kernel_pool import kernel_lifespan
+from .notebook_data.cell_search import search_cells
+from .notebook_data.file_store import CELL_URI_TEMPLATE
+from .tools.execution_tools import (
     NotebookExecutionToolError,
     execute_cell,
     execute_cells,
@@ -23,7 +23,7 @@ from .notebook_cell_executions import (
     set_kernel_spec,
     stop_kernel,
 )
-from .notebook_file_tools import (
+from .tools.file_tools import (
     add_cell,
     clear_output,
     clear_outputs,

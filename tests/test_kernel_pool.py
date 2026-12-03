@@ -9,7 +9,8 @@ from anyio import CancelScope
 from fastmcp.exceptions import ToolError
 from nbformat import NotebookNode
 
-from jupyter_notebook_mcp._kernel_pool import KernelPool, with_notebook_venv_hint
+from jupyter_notebook_mcp.kernel_management.kernel_pool import KernelPool
+from jupyter_notebook_mcp.kernel_management.kernel_specs import with_notebook_venv_hint
 
 
 def test_notebook_venv_search_stops_at_git_boundary_or_eighth_parent() -> None:
@@ -49,11 +50,11 @@ class KernelCleanupTests(IsolatedAsyncioTestCase):
             async_start_new_kernel_client=AsyncMock(),
         )
         self.make_manager = self.enterContext(patch(
-            "jupyter_notebook_mcp._kernel_pool._make_manager",
+            "jupyter_notebook_mcp.kernel_management.kernel_pool.make_kernel_manager",
             return_value=self.manager,
         ))
         self.enterContext(patch(
-            "jupyter_notebook_mcp._kernel_pool._NotebookClient",
+            "jupyter_notebook_mcp.kernel_management.kernel_pool.NotebookKernelClient",
             return_value=self.client,
         ))
 
@@ -177,8 +178,8 @@ class KernelCleanupTests(IsolatedAsyncioTestCase):
         ]
         self.make_manager.side_effect = managers
         with (
-            patch("jupyter_notebook_mcp._kernel_pool._NotebookClient", side_effect=clients),
-            patch("jupyter_notebook_mcp._kernel_pool.KernelStderr", side_effect=stderr),
+            patch("jupyter_notebook_mcp.kernel_management.kernel_pool.NotebookKernelClient", side_effect=clients),
+            patch("jupyter_notebook_mcp.kernel_management.kernel_pool.KernelStderr", side_effect=stderr),
         ):
             async with asyncio.TaskGroup() as tasks:
                 pool = KernelPool(tasks)
@@ -200,11 +201,11 @@ class KernelCleanupTests(IsolatedAsyncioTestCase):
             diagnostic=Mock(return_value="zmq.error.ZMQError: Address already in use"),
             close=AsyncMock(),
         )
-        with patch("jupyter_notebook_mcp._kernel_pool.KernelStderr", return_value=stderr):
+        with patch("jupyter_notebook_mcp.kernel_management.kernel_pool.KernelStderr", return_value=stderr):
             async with asyncio.TaskGroup() as tasks:
                 pool = KernelPool(tasks)
                 try:
-                    with self.assertLogs("jupyter_notebook_mcp._kernel_pool", level="ERROR"):
+                    with self.assertLogs("jupyter_notebook_mcp.kernel_management.kernel_pool", level="ERROR"):
                         with self.assertRaisesRegex(RuntimeError, "Failed to clean up the previous kernel") as raised:
                             async with pool.use_kernel(self.path, self.notebook):
                                 self.fail("A port collision should prevent this kernel from being used")
@@ -330,8 +331,8 @@ class KernelCleanupTests(IsolatedAsyncioTestCase):
                 self.manager.shutdown_kernel.side_effect = shutdown
                 with (
                     patch.dict("os.environ", {"JUPYTER_NOTEBOOK_MCP_KERNEL_IDLE_TIMEOUT_SECONDS": "0.01"}),
-                    patch("jupyter_notebook_mcp._kernel_pool._IDLE_SHUTDOWN_RETRY_SECONDS", 0.01),
-                    self.assertLogs("jupyter_notebook_mcp._kernel_pool", level="ERROR") as logs,
+                    patch("jupyter_notebook_mcp.kernel_management.kernel_pool._IDLE_SHUTDOWN_RETRY_SECONDS", 0.01),
+                    self.assertLogs("jupyter_notebook_mcp.kernel_management.kernel_pool", level="ERROR") as logs,
                 ):
                     async with asyncio.TaskGroup() as tasks:
                         pool = KernelPool(tasks)
@@ -354,8 +355,8 @@ class KernelCleanupTests(IsolatedAsyncioTestCase):
         self.manager.shutdown_kernel.side_effect = [OSError("shutdown failed"), None]
         with (
             patch.dict("os.environ", {"JUPYTER_NOTEBOOK_MCP_KERNEL_IDLE_TIMEOUT_SECONDS": "0.01"}),
-            patch("jupyter_notebook_mcp._kernel_pool._IDLE_SHUTDOWN_RETRY_SECONDS", 60.0),
-            patch("jupyter_notebook_mcp._kernel_pool._logger.exception", side_effect=lambda *args: retry_scheduled.set()),
+            patch("jupyter_notebook_mcp.kernel_management.kernel_pool._IDLE_SHUTDOWN_RETRY_SECONDS", 60.0),
+            patch("jupyter_notebook_mcp.kernel_management.kernel_pool._logger.exception", side_effect=lambda *args: retry_scheduled.set()),
         ):
             async with asyncio.timeout(5):
                 async with asyncio.TaskGroup() as tasks:
@@ -379,7 +380,7 @@ class KernelCleanupTests(IsolatedAsyncioTestCase):
                 async with asyncio.TaskGroup() as tasks:
                     pool = KernelPool(tasks)
                     try:
-                        with self.assertLogs("jupyter_notebook_mcp._kernel_pool", level="ERROR"):
+                        with self.assertLogs("jupyter_notebook_mcp.kernel_management.kernel_pool", level="ERROR"):
                             with self.assertRaises(ValueError) as caught:
                                 async with pool.use_kernel(self.path, self.notebook):
                                     raise original_error

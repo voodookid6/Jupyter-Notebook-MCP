@@ -50,6 +50,10 @@ The agent needs to know whether the execution it just performed used a fresh ker
 
 The tool returns `interrupted: true` when the running cell reports `KeyboardInterrupt` and the kernel reaches idle within five seconds of the request. It returns `false` when there is no running cell or when confirmation is unavailable. A cell that catches the interrupt can keep running or exit without reporting `KeyboardInterrupt`.
 
+Jupyter sends the interrupt using the kernelspec's `interrupt_mode`. If the cell finishes and the kernel reaches idle without a `KeyboardInterrupt` reply, the tool returns `interrupted: false` with a hint that the cause is unknown. The Jupyter protocol leaves the exception name to the kernel, and an idle message can also follow natural completion.
+
+Execution timeout recovery uses the timed-out cell's idle message to decide whether to keep the kernel.
+
 ### Per-cell execution timeout
 
 Each cell is an independent execution unit and receives its own timeout. An agent requesting a batch of cells can therefore anticipate the timeout allowance for each cell, rather than having later cells inherit whatever time remains from earlier ones. The timeout error includes a bounded preview for immediate diagnosis. The notebook save preserves collected outputs for follow-up reads.

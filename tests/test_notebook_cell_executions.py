@@ -1389,17 +1389,27 @@ class NotebookExecutionTests(NotebookTestCase):
             )
 
     async def test_interrupt_kernel_interrupts_direct_execution(self) -> None:
+        await self._assert_interrupt_reports_direct_execution_outcome(convert_error=False)
+
+    async def test_interrupt_kernel_explains_an_unconfirmed_interrupt(self) -> None:
+        await self._assert_interrupt_reports_direct_execution_outcome(convert_error=True)
+
+    async def _assert_interrupt_reports_direct_execution_outcome(self, *, convert_error: bool) -> None:
         tool = mcp.add_tool(execute_code)
         self.addCleanup(mcp.local_provider.remove_tool, tool.name)
         original = self.path.read_bytes()
         path_arg = {"path": str(self.path)}
         started = self.directory / "interrupt-code-started"
+        on_interrupt = "raise RuntimeError('cancelled') from None" if convert_error else "raise"
         source = (
             "from pathlib import Path\n"
             "sentinel = 12345\n"
-            f"Path({str(started)!r}).touch()\n"
-            "while True:\n"
-            "    pass"
+            "try:\n"
+            f"    Path({str(started)!r}).touch()\n"
+            "    while True:\n"
+            "        pass\n"
+            "except KeyboardInterrupt:\n"
+            f"    {on_interrupt}"
         )
         async with Client(mcp) as client:
             async with asyncio.TaskGroup() as tasks:
@@ -1416,11 +1426,18 @@ class NotebookExecutionTests(NotebookTestCase):
                 status = await client.call_tool("kernel_status", path_arg, timeout=5)
                 self.assertEqual(status.structured_content, {"alive": True, "busy": True})
                 interruption = await client.call_tool("interrupt_kernel", path_arg, timeout=10)
-                self.assertEqual(interruption.structured_content, {"interrupted": True})
+                assert interruption.structured_content is not None
+                if convert_error:
+                    self.assertIs(interruption.structured_content["interrupted"], False)
+                    self.assertIn("kernel went idle", interruption.structured_content["hint"])
+                    self.assertIn("is unknown", interruption.structured_content["hint"])
+                else:
+                    self.assertEqual(interruption.structured_content, {"interrupted": True})
                 interrupted = await asyncio.wait_for(execution, timeout=10)
 
             self.assertTrue(interrupted.failed)
-            self.assertIn("KeyboardInterrupt", [output.get("ename") for output in interrupted.outputs])
+            expected_error = "RuntimeError" if convert_error else "KeyboardInterrupt"
+            self.assertIn(expected_error, [output.get("ename") for output in interrupted.outputs])
 
             followup = await call_tool_as(client, "execute_code", self.path, ExecutedCode, code="print(sentinel, end='')")
             self.assertFalse(followup.fresh_kernel)

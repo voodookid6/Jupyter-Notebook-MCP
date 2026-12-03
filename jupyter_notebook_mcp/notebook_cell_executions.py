@@ -10,6 +10,7 @@ from nbclient.exceptions import CellExecutionError
 from nbformat import NotebookNode
 
 from ._kernel_pool import (
+    InterruptedKernel,
     KernelCellTimeout,
     KernelInfo,
     KernelPool,
@@ -78,11 +79,6 @@ class KernelSelection:
 @dataclass(frozen=True)
 class StoppedKernel:
     stopped: bool = field(metadata={"description": "True if an existing kernel was stopped."})
-
-
-@dataclass(frozen=True)
-class InterruptedKernel:
-    interrupted: bool = field(metadata={"description": "True if the running cell reported KeyboardInterrupt and went idle after the request."})
 
 
 def _kernel_pool(ctx: Context) -> KernelPool:
@@ -295,9 +291,10 @@ async def stop_kernel(ctx: Context, path: str) -> StoppedKernel:
 
 async def interrupt_kernel(ctx: Context, path: str) -> InterruptedKernel:
     """Interrupt the running cell. Wait up to five seconds for it to report
-    KeyboardInterrupt and for the kernel to reach idle. Return false without confirmation.
+    KeyboardInterrupt and for the kernel to reach idle. If the cell finishes
+    without confirming an interrupt, return interrupted=false with a hint.
     """
     notebook_path = await run_sync(Path(path).resolve)
     validate_notebook_path(notebook_path)
     pool = _kernel_pool(ctx)
-    return InterruptedKernel(await pool.interrupt(notebook_path))
+    return await pool.interrupt(notebook_path)

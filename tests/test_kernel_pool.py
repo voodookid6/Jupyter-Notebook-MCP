@@ -113,7 +113,7 @@ class KernelCleanupTests(IsolatedAsyncioTestCase):
                     pass
                 with self.assertRaisesRegex(RuntimeError, "shutdown failed"):
                     await pool.stop(self.path)
-                self.assertFalse(await pool.interrupt(self.path))
+                self.assertEqual(await pool.interrupt(self.path), {"interrupted": False})
                 self.manager.interrupt_kernel.assert_not_awaited()
                 async with pool.use_kernel(self.path, self.notebook) as (_, fresh):
                     self.assertTrue(fresh)

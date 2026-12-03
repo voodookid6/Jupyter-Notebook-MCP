@@ -26,6 +26,7 @@ from nbclient import NotebookClient
 from nbclient.exceptions import CellExecutionComplete, CellTimeoutError, DeadKernelError
 from nbformat import NotebookNode
 from traitlets import TraitError
+from typing_extensions import NotRequired, TypedDict
 
 from ._async_utils import wait_for_task
 from ._kernel_stderr import KernelStderr
@@ -76,6 +77,11 @@ class KernelInfo:
     name: str
     display_name: str
     language: str
+
+
+class InterruptedKernel(TypedDict):
+    interrupted: bool
+    hint: NotRequired[str]
 
 
 class KernelCellTimeout(CellTimeoutError):
@@ -287,28 +293,34 @@ class _NotebookClient(NotebookClient):
             output["data"] = content["data"]
             output["metadata"] = content["metadata"]
 
-    async def interrupt_cell(self, manager: AsyncKernelManager) -> bool:
+    async def interrupt_cell(self, manager: AsyncKernelManager) -> InterruptedKernel:
         reply = self.task_poll_for_reply
         if self._interrupt_pending or self._cell_idle or reply is None or reply.done():
-            return False
+            return {"interrupted": False}
 
         self._interrupt_pending = True
         try:
             async with asyncio.timeout(_INTERRUPT_TIMEOUT_SECONDS):
                 if not await manager.is_alive() or reply.done() or self._cell_idle:
-                    return False
+                    return {"interrupted": False}
                 await manager.interrupt_kernel()
                 # A timeout in this tool must leave NBClient's reply task running.
                 await asyncio.wait((reply,))
         except TimeoutError:
-            return False
+            return {"interrupted": False}
         finally:
             self._interrupt_pending = False
 
         if reply is not self.task_poll_for_reply or not self._cell_idle or reply.cancelled() or reply.exception():
-            return False
+            return {"interrupted": False}
         content = reply.result()["content"]
-        return content.get("status") == "error" and content.get("ename") == "KeyboardInterrupt"
+        if content.get("status") == "error" and content.get("ename") == "KeyboardInterrupt":
+            return {"interrupted": True}
+        return {
+            "interrupted": False,
+            "hint": "The cell finished and the kernel went idle after the interrupt request. "
+                    "Whether the interrupt caused the cell to stop is unknown.",
+        }
 
     def _prepare_cell(self, *, cell_index: int, **_: object) -> None:
         self._cell_idle = False
@@ -560,11 +572,11 @@ class KernelPool:
         del self._kernels[path]
         self._cancel_idle(kernel)
 
-    async def interrupt(self, path: Path) -> bool:
+    async def interrupt(self, path: Path) -> InterruptedKernel:
         """Interrupt the running cell and wait for the kernel to confirm it stopped."""
         kernel = self._kernels.get(path)
         if kernel is None or not kernel.busy or kernel.shutdown_task is not None:
-            return False
+            return {"interrupted": False}
         return await kernel.client.interrupt_cell(kernel.manager)
 
     async def close(self) -> None:

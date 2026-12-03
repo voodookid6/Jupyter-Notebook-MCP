@@ -22,6 +22,7 @@ jobs:
           version: "0.9.11"
           python-version: "3.14"
           enable-cache: true
+          save-cache: false
 
       - name: Run Ruff
         id: ruff
@@ -56,6 +57,7 @@ jobs:
           version: "0.9.11"
           python-version: ${{ matrix.python-version }}
           enable-cache: true
+          save-cache: false
 
       - name: Install locked dependencies
         run: uv sync --locked
@@ -98,6 +100,7 @@ jobs:
           version: "0.9.11"
           python-version: ${{ matrix.python-version }}
           enable-cache: true
+          save-cache: true
 
       - name: Run pytest
         id: pytest

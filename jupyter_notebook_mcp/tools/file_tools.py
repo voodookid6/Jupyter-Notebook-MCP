@@ -12,7 +12,6 @@ from mcp.types import AudioContent, ImageContent, TextContent
 from nbformat import NotebookNode
 
 from ..notebook_data.file_store import (
-    CELL_URI_TEMPLATE,
     CellTarget,
     CellType,
     CellVersion,
@@ -37,6 +36,7 @@ from ..notebook_data.output_formatting import (
     saved_audio_data,
 )
 
+CELL_URI_TEMPLATE = "notebook://notebooks/{path}/cells/{cell_id}"
 _markdown = MarkdownIt("commonmark")
 
 cell_constructors = {

@@ -11,7 +11,6 @@ from fastmcp.tools import Tool, ToolResult
 from mcp.types import CallToolRequestParams, ToolAnnotations
 
 from .kernel_management.kernel_pool import kernel_lifespan
-from .notebook_data.file_store import CELL_URI_TEMPLATE
 from .tools.execution_tools import (
     NotebookExecutionToolError,
     execute_cell,
@@ -23,6 +22,7 @@ from .tools.execution_tools import (
     stop_kernel,
 )
 from .tools.file_tools import (
+    CELL_URI_TEMPLATE,
     add_cell,
     clear_output,
     clear_outputs,

@@ -49,7 +49,6 @@ notebook_format: NotebookFormat = nbformat
 _logger = logging.getLogger(__name__)
 _notebook_locks: WeakValueDictionary[Path, Lock] = WeakValueDictionary()
 CellType = Literal["code", "markdown", "raw"]
-CELL_URI_TEMPLATE = "notebook://notebooks/{path}/cells/{cell_id}"
 
 
 @dataclass(frozen=True)

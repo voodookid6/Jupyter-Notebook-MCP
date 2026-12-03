@@ -8,7 +8,7 @@ from collections.abc import Iterator, Sequence
 from dataclasses import asdict, dataclass, field
 from itertools import islice
 from json import JSONDecodeError, dumps, load, loads
-from sys import executable, stdin, stdout
+from sys import executable, flags, stdin, stdout
 from typing import TypedDict, cast
 
 from nbformat import NotebookNode
@@ -82,8 +82,9 @@ class _SearchError(TypedDict):
 
 async def run_search(request: bytes) -> _SearchSuccess | _SearchError:
     # A backtracking regex can hold the GIL, so a worker thread cannot isolate it.
+    python_flags = ("-P",) if flags.safe_path else ()
     process = await create_subprocess_exec(
-        executable, "-m", "jupyter_notebook_mcp.notebook_data.cell_search",
+        executable, *python_flags, "-m", "jupyter_notebook_mcp.notebook_data.cell_search",
         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
         creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
     )

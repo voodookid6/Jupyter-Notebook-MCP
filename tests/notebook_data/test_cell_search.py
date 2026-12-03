@@ -77,13 +77,21 @@ class CellSearchWorkerTests(NotebookTestCase):
             )
 
         async with Client(mcp) as client:
-            with patch.object(cell_search, "create_subprocess_exec", side_effect=fail_worker):
-                result = await client.call_tool(
-                    "search_cells", {"path": str(self.path), "query": "print"}, raise_on_error=False,
-                )
+            for safe_path, expected_options in ((False, ("-m",)), (True, ("-P", "-m"))):
+                with (
+                    self.subTest(safe_path=safe_path),
+                    patch.object(cell_search, "flags", Mock(safe_path=safe_path)),
+                    patch.object(cell_search, "create_subprocess_exec", side_effect=fail_worker) as spawn,
+                ):
+                    result = await client.call_tool(
+                        "search_cells", {"path": str(self.path), "query": "print"}, raise_on_error=False,
+                    )
 
-        self.assertTrue(result.is_error)
-        [error] = result.content
-        assert isinstance(error, TextContent)
-        self.assertIn("exit code 7", error.text)
-        self.assertIn("search worker diagnostic", error.text)
+                    spawn.assert_awaited_once()
+                    assert spawn.await_args is not None
+                    self.assertEqual(spawn.await_args.args[1:-1], expected_options)
+                    self.assertTrue(result.is_error)
+                    [error] = result.content
+                    assert isinstance(error, TextContent)
+                    self.assertIn("exit code 7", error.text)
+                    self.assertIn("search worker diagnostic", error.text)

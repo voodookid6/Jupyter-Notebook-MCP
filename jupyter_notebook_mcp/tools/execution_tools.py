@@ -209,7 +209,7 @@ async def _execute_cells(
             for offset, (index, cell) in enumerate(selected.items()):
                 previous_outputs = cell.get("outputs")
                 try:
-                    executed = await client.async_execute_cell(cell, index)
+                    executed = await client.run_cell(cell, index)
                     failed = False
                 except KernelCellTimeout as error:
                     timed_out = (index, cell, error)

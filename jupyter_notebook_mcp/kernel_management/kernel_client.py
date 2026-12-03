@@ -6,10 +6,11 @@ from time import monotonic
 
 from jupyter_client.asynchronous.client import AsyncKernelClient
 from jupyter_client.manager import AsyncKernelManager
-from nbclient.exceptions import CellExecutionComplete, CellTimeoutError
+from nbclient.exceptions import CellExecutionComplete, CellTimeoutError, DeadKernelError
 from nbformat import NotebookNode
 from typing_extensions import NotRequired, TypedDict
 
+from ..notebook_data.file_store import cell_source, notebook_format
 from .nbclient_compat import NBClientAdapter
 
 _INTERRUPT_TIMEOUT_SECONDS = 5
@@ -41,35 +42,67 @@ class NotebookKernelClient(NBClientAdapter):
             iopub_timeout=_INTERRUPT_TIMEOUT_SECONDS,
             record_timing=False,
             on_cell_execute=self._prepare_cell,
+            on_cell_complete=self._track_cell_reply,
             on_cell_executed=self._check_cell_completion,
         )
         self._cell_idle = False
         self._interrupt_pending = False
+        self._cell_reply: asyncio.Future[dict[str, object]] | None = None
+        self._scratch_client: NotebookKernelClient | None = None
 
     async def async_execute_code(self, capture: NotebookNode) -> None:
         """Run source without adding a cell to the saved notebook."""
-        self._cell_idle = False
-        await self._execute_unsaved_cell(capture)
+        assert isinstance(self.km, AsyncKernelManager)
+        assert isinstance(self.kc, AsyncKernelClient)
+        cell = notebook_format.v4.new_code_cell(cell_source(capture))
+        notebook = NotebookNode(cells=[cell], metadata={})
+        scratch = NotebookKernelClient(notebook, self.km)
+        # The pool owns these channels and serializes both clients' requests.
+        scratch.kc = self.kc
+        scratch.timeout = self.timeout
+        caller = asyncio.current_task()
+        assert caller is not None
+        pending_cancels = caller.cancelling()
+        self._scratch_client = scratch
+        try:
+            await scratch.run_cell(cell, 0)
+        except DeadKernelError as error:
+            # NBClient can translate caller cancellation during polling into a kernel death.
+            if caller.cancelling() > pending_cancels and isinstance(error.__context__, asyncio.CancelledError):
+                raise error.__context__ from None
+            raise
+        finally:
+            self._scratch_client = None
+            capture["outputs"] = cell["outputs"]
+
+    async def run_cell(self, cell: NotebookNode, cell_index: int) -> NotebookNode:
+        self._cell_reply = None
+        try:
+            return await self.async_execute_cell(cell, cell_index)
+        finally:
+            if self._cell_reply is not None and not self._cell_reply.done():
+                self._cell_reply.cancel()
 
     async def interrupt_cell(self, manager: AsyncKernelManager) -> InterruptedKernel:
-        reply = self._active_reply
-        if self._interrupt_pending or self._cell_idle or reply is None or reply.done():
+        executing = self._scratch_client or self
+        reply = executing._cell_reply
+        if self._interrupt_pending or executing._cell_idle or reply is None or reply.done():
             return {"interrupted": False}
 
         self._interrupt_pending = True
         try:
             async with asyncio.timeout(_INTERRUPT_TIMEOUT_SECONDS):
-                if not await manager.is_alive() or reply.done() or self._cell_idle:
+                if not await manager.is_alive() or reply.done() or executing._cell_idle:
                     return {"interrupted": False}
                 await manager.interrupt_kernel()
-                # A timeout in this tool must leave NBClient's reply task running.
+                # Timing out the interrupt must leave execution running.
                 await asyncio.wait((reply,))
         except TimeoutError:
             return {"interrupted": False}
         finally:
             self._interrupt_pending = False
 
-        if reply is not self._active_reply or not self._cell_idle or reply.cancelled() or reply.exception():
+        if reply is not executing._cell_reply or not executing._cell_idle or reply.cancelled():
             return {"interrupted": False}
         content = reply.result()["content"]
         assert isinstance(content, dict)
@@ -86,6 +119,10 @@ class NotebookKernelClient(NBClientAdapter):
         # NBClient replaces the cell's outputs after this hook.
         self.clear_display_id_mapping(cell_index)
 
+    def _track_cell_reply(self, **_: object) -> None:
+        # NBClient calls on_cell_complete after submitting the execution request.
+        self._cell_reply = asyncio.get_running_loop().create_future()
+
     def process_message(self, msg: dict[str, object], cell: NotebookNode, cell_index: int) -> NotebookNode | None:
         try:
             return super().process_message(msg, cell, cell_index)
@@ -96,6 +133,8 @@ class NotebookKernelClient(NBClientAdapter):
     async def _check_cell_completion(
         self, *, cell: NotebookNode, cell_index: int, execute_reply: dict[str, object],
     ) -> None:
+        if self._cell_reply is not None:
+            self._cell_reply.set_result(execute_reply)
         content = execute_reply["content"]
         assert isinstance(content, dict)
         if content.get("timeout_marker") is _TIMEOUT_REPLY:

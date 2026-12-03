@@ -32,6 +32,7 @@ from tests._support import (
     NotebookTestCase,
     call_cell,
     call_tool_as,
+    media_client,
     output_previews,
     write_notebook,
 )
@@ -447,7 +448,7 @@ class NotebookFileToolTests(NotebookTestCase):
 
     async def test_output_readers_report_available_saved_indices(self) -> None:
         args = {"path": str(self.path), "cell_id": "existing", "output_index": 1}
-        async with Client(mcp) as client:
+        async with media_client() as client:
             for tool, extra in (("read_cell_output", {}), ("read_cell_image", {"mime_type": "image/png"})):
                 with self.subTest(tool=tool):
                     missing = await client.call_tool(tool, {**args, **extra}, raise_on_error=False)
@@ -579,7 +580,7 @@ class NotebookFileToolTests(NotebookTestCase):
         self.path.write_text(json.dumps(notebook), encoding="utf-8")
         before = self.path.read_bytes()
 
-        async with Client(mcp) as client:
+        async with media_client() as client:
             preview = await call_cell(
                 client, "read_cell", self.path, index=0, include_outputs=True, max_output_chars=10_000,
             )
@@ -648,7 +649,7 @@ class NotebookFileToolTests(NotebookTestCase):
         self.path.write_text(json.dumps(notebook), encoding="utf-8")
         before = self.path.read_bytes()
 
-        async with Client(mcp) as client:
+        async with media_client() as client:
             args = {"path": str(self.path), "index": 0, "output_index": 1}
             cell = await call_cell(client, "read_cell", self.path, index=0, include_outputs=True)
             self.assertEqual(cell.output_indices, [0, 1])
@@ -677,6 +678,47 @@ class NotebookFileToolTests(NotebookTestCase):
                     self.assertTrue(result.is_error)
 
         self.assertEqual(self.path.read_bytes(), before)
+
+    async def test_read_cell_audio_selects_clips_within_one_output(self) -> None:
+        notebook = json.loads(self.path.read_bytes())
+        notebook["cells"][0]["outputs"].append({
+            "output_type": "display_data",
+            "data": {
+                "audio/wav": "YQ==",
+                "text/html": (
+                    '<audio src="data:audio/wav;base64,Yg=="></audio>'
+                    '<audio src="data:audio/ogg;base64,eA=="></audio>'
+                    '<audio><source src="data:audio/wav;base64,Yw=="></audio>'
+                ),
+            },
+            "metadata": {},
+        })
+        self.path.write_text(json.dumps(notebook), encoding="utf-8")
+
+        async with media_client() as client:
+            args = {"path": str(self.path), "index": 0, "output_index": 1}
+            page = await client.call_tool("read_cell_output", args)
+            assert page.structured_content is not None
+            self.assertEqual(page.structured_content["output"]["audio"], [
+                {"mime_type": "audio/wav", "clip_count": 3}, {"mime_type": "audio/ogg"},
+            ])
+            wav_args = {**args, "mime_type": "audio/wav"}
+            for clip_index, data in enumerate(("YQ==", "Yg==", "Yw==")):
+                request = {**wav_args, "clip_index": clip_index} if clip_index else wav_args
+                result = await client.call_tool("read_cell_audio", request)
+                clip, hint = result.content
+                self.assertEqual(clip, AudioContent(type="audio", mime_type="audio/wav", data=data))
+                assert isinstance(hint, TextContent)
+                self.assertIn(f"Clip {clip_index + 1} of 3", hint.text)
+                self.assertIn("clip_index from 0 to 2", hint.text)
+            for clip_index in (-1, 3):
+                error = await client.call_tool(
+                    "read_cell_audio", {**wav_args, "clip_index": clip_index}, raise_on_error=False,
+                )
+                self.assertTrue(error.is_error)
+                [message] = error.content
+                assert isinstance(message, TextContent)
+                self.assertIn("0 <= clip_index < 3", message.text)
 
     async def test_read_cell_can_expand_the_output_preview(self) -> None:
         output = '"\\' * DEFAULT_MAX_OUTPUT_CHARS + "\n"

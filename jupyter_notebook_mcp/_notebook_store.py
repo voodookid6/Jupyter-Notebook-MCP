@@ -362,7 +362,7 @@ def textual_output_mime(mime_type: str, value: object) -> str:
 
 
 class _EmbeddedAudioParser(HTMLParser):
-    def __init__(self, audio: dict[str, str]) -> None:
+    def __init__(self, audio: dict[str, list[str]]) -> None:
         super().__init__()
         self.audio = audio
         self.in_audio = False
@@ -374,16 +374,16 @@ class _EmbeddedAudioParser(HTMLParser):
             src = dict(attrs).get("src") or ""
             match = _audio_data_uri.match(src)
             if match and len(src) > match.end():
-                self.audio.setdefault(match[1].lower(), src[match.end():])
+                self.audio.setdefault(match[1].lower(), []).append(src[match.end():])
 
     def handle_endtag(self, tag: str) -> None:
         if tag == "audio":
             self.in_audio = False
 
 
-def saved_audio_data(data: dict[str, object]) -> dict[str, str]:
+def saved_audio_data(data: dict[str, object]) -> dict[str, list[str]]:
     audio = {
-        mime: value for mime, value in data.items()
+        mime: [value] for mime, value in data.items()
         if mime.startswith("audio/") and isinstance(value, str) and value
     }
     # IPython.display.Audio wraps an embedded clip in HTML.
@@ -412,7 +412,7 @@ def _previewable_output(output: NotebookNode, mime_type: str | None = None) -> d
         return None
 
     data: dict[str, object] = output["data"]
-    media: dict[str, list[dict[str, str]]] = {}
+    media: dict[str, object] = {}
     if mime_type is None:
         mime_type = "text/plain"
         text = data.get(mime_type)
@@ -424,7 +424,10 @@ def _previewable_output(output: NotebookNode, mime_type: str | None = None) -> d
             media["images"] = images
         audio = saved_audio_data(data)
         if audio:
-            media["audio"] = [{"mime_type": mime} for mime in audio]
+            media["audio"] = [
+                {"mime_type": mime, "clip_count": len(clips)} if len(clips) > 1 else {"mime_type": mime}
+                for mime, clips in audio.items()
+            ]
     else:
         text = textual_output_mime(mime_type, data[mime_type])
     if not isinstance(text, str) and not media:

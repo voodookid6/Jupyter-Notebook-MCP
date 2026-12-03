@@ -73,9 +73,7 @@ preview can still be fetched if its index is below output_count.
 If outputs_filtered is true, the preview may omit some representations.
 Use read_cell_output to page through saved text and list its text_mime_types.
 For search matches with a mime_type, pass it to read_cell_output along with
-output_index. To retrieve media, use read_cell_image for descriptors in images or
-read_cell_audio for descriptors in audio. Pass the descriptor's MIME type and
-its output's original index."""
+output_index."""
 
 
 class _ExecutionTimeoutMiddleware(Middleware):
@@ -107,8 +105,6 @@ mcp.tool(notebook_overview, annotations=_READ_ONLY)
 mcp.tool(read_cell, annotations=_READ_ONLY)
 mcp.tool(read_cells, annotations=_READ_ONLY)
 mcp.tool(read_cell_output, annotations=_READ_ONLY)
-mcp.tool(read_cell_image, annotations=_READ_ONLY)
-mcp.tool(read_cell_audio, annotations=_READ_ONLY)
 mcp.tool(search_cells, annotations=_READ_ONLY)
 mcp.tool(add_cell, annotations=_ADD)
 mcp.tool(edit_cell, annotations=_IDEMPOTENT_DESTRUCTIVE)
@@ -158,11 +154,26 @@ def main() -> None:
         "--allow-direct-execute", action="store_true",
         help="Allow code to run in a notebook's kernel without adding a cell.",
     )
+    parser.add_argument(
+        "--allow-media-tools", action="store_true",
+        help="Expose the tools that return native MCP image and audio content.",
+    )
     args = parser.parse_args()
+    instructions = _INSTRUCTIONS
+    media_tools_env = getenv("JUPYTER_NOTEBOOK_MCP_ALLOW_MEDIA_TOOLS", "").strip().lower()
+    if args.allow_media_tools or media_tools_env in {"1", "true"}:
+        mcp.tool(read_cell_image, annotations=_READ_ONLY)
+        mcp.tool(read_cell_audio, annotations=_READ_ONLY)
+        instructions += (
+            "\n\nTo retrieve media, use read_cell_image for descriptors in images or "
+            "read_cell_audio for descriptors in audio. Pass the descriptor's MIME type and "
+            "its output's original index."
+        )
     if args.allow_direct_execute or getenv("JUPYTER_NOTEBOOK_MCP_ALLOW_DIRECT_EXECUTE", "").strip().lower() in {"1", "true"}:
         mcp.tool(execute_code, annotations=_EXECUTE)
-        mcp.instructions = _INSTRUCTIONS + (
+        instructions += (
             "\n\nUse execute_code to send source directly to a notebook's kernel. "
             "Its outputs are returned as a bounded preview and are held in memory only."
         )
+    mcp.instructions = instructions
     mcp.run()

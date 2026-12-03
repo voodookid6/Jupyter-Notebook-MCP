@@ -6,7 +6,7 @@ from typing import Literal
 
 from fastmcp.tools import ToolResult
 from markdown_it import MarkdownIt
-from mcp.types import AudioContent, ImageContent
+from mcp.types import AudioContent, ImageContent, TextContent
 
 from ._notebook_store import (
     DEFAULT_MAX_OUTPUT_CHARS,
@@ -221,7 +221,7 @@ async def read_cell_image(
         index: Zero-based cell position.
         cell_id: Cell ID.
     """
-    encoded = await _read_media_data(path, output_index, mime_type, index, cell_id, "image")
+    encoded, _ = await _read_media_data(path, output_index, mime_type, index, cell_id, "image")
     return ToolResult(content=[ImageContent(type="image", mime_type=mime_type, data=encoded)])
 
 
@@ -231,19 +231,33 @@ async def read_cell_audio(
     mime_type: str,
     index: int | None = None,
     cell_id: str | None = None,
+    *,
+    clip_index: int = 0,
 ) -> ToolResult:
     """Retrieve one saved audio clip as native MCP audio. Provide exactly one cell selector.
 
-    Supports saved audio MIME payloads and embedded HTML audio.
+    Supports saved audio MIME payloads and embedded HTML audio. Use clip_index
+    to select a clip when the output contains multiple clips of that MIME type.
 
     Args:
         output_index: Original zero-based index from output_indices for a saved audio descriptor.
         mime_type: Exact MIME type from the audio descriptor.
         index: Zero-based cell position.
         cell_id: Cell ID.
+        clip_index: Zero-based clip index for this MIME type within the output.
+            A saved MIME payload comes first, followed by embedded clips in HTML order.
     """
-    encoded = await _read_media_data(path, output_index, mime_type, index, cell_id, "audio")
-    return ToolResult(content=[AudioContent(type="audio", mime_type=mime_type, data=encoded)])
+    encoded, clip_count = await _read_media_data(
+        path, output_index, mime_type, index, cell_id, "audio", clip_index=clip_index,
+    )
+    content: list[AudioContent | TextContent] = [AudioContent(type="audio", mime_type=mime_type, data=encoded)]
+    if clip_count > 1:
+        content.append(TextContent(
+            type="text",
+            text=f"Clip {clip_index + 1} of {clip_count} for {mime_type}. "
+                 f"Use clip_index from 0 to {clip_count - 1} to select a clip in this output.",
+        ))
+    return ToolResult(content=content)
 
 
 async def _read_media_data(
@@ -253,25 +267,38 @@ async def _read_media_data(
     index: int | None,
     cell_id: str | None,
     media_type: Literal["image", "audio"],
-) -> str:
+    *,
+    clip_index: int = 0,
+) -> tuple[str, int]:
     if not mime_type.startswith(f"{media_type}/"):
         raise ValueError(f"An {media_type} MIME type is required")
     async with open_cells(path) as (_, cells):
         position = cell_index(cells, index, cell_id)
         data: dict[str, object] = cell_output_at(cells[position], position, output_index).get("data", {})
-        payload = saved_audio_data(data).get(mime_type) if media_type == "audio" else data.get(mime_type)
+        if media_type == "audio":
+            clips = saved_audio_data(data).get(mime_type, [])
+            clip_count = len(clips)
+            if clip_count and not 0 <= clip_index < clip_count:
+                raise ValueError(
+                    f"Clip index out of range: {clip_index}. For {mime_type} in output {output_index}, "
+                    f"valid indices satisfy 0 <= clip_index < {clip_count}."
+                )
+            payload = clips[clip_index] if clips else None
+        else:
+            payload = data.get(mime_type)
+            clip_count = 1
         if not isinstance(payload, str) or not payload:
             raise ValueError(f"Output {output_index} has no saved {mime_type} {media_type}")
 
     if mime_type == "image/svg+xml":
-        return b64encode(payload.encode("utf-8")).decode("ascii")
+        return b64encode(payload.encode("utf-8")).decode("ascii"), clip_count
     encoded = "".join(payload.split())
     try:
         if not b64decode(encoded, validate=True):
             raise ValueError(f"Empty {media_type} data")
     except ValueError as error:
         raise ValueError(f"Output {output_index} has invalid base64 for {mime_type}") from error
-    return encoded
+    return encoded, clip_count
 
 
 async def add_cell(

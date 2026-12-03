@@ -70,6 +70,10 @@ def main() -> int:
         "--allow-direct-execute", action="store_true",
         help="Let the registered server run code in a notebook's kernel without adding a cell.",
     )
+    parser.add_argument(
+        "--allow-media-tools", action="store_true",
+        help="Expose the registered server's native image and audio tools.",
+    )
     args = parser.parse_args()
     if args.config and args.client not in FILE_CLIENTS:
         parser.error("--config is only available for Cursor and Claude Desktop")
@@ -78,6 +82,8 @@ def main() -> int:
     arguments = ["-P", "-m", "jupyter_notebook_mcp"]
     if args.allow_direct_execute:
         arguments.append("--allow-direct-execute")
+    if args.allow_media_tools:
+        arguments.append("--allow-media-tools")
     try:
         if args.client in CLI_CLIENTS:
             register_with_cli(args.client, command, arguments)

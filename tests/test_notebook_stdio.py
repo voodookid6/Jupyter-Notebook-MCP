@@ -8,17 +8,23 @@ from fastmcp import Client
 from fastmcp.client.transports import StdioTransport
 from mcp.types import TextContent, TextResourceContents
 
-from tests._support import NotebookTestCase, call_cell, write_notebook
+from tests._support import NotebookTestCase, call_cell, media_client, write_notebook
 
 
 class NotebookStdioTests(NotebookTestCase):
-    async def test_execute_code_cli_flag_enables_tool(self) -> None:
+    async def test_cli_flags_enable_optional_tools_with_instructions(self) -> None:
         transport = StdioTransport(
-            sys.executable, ["-m", "jupyter_notebook_mcp", "--allow-direct-execute"],
-            env={"JUPYTER_NOTEBOOK_MCP_ALLOW_DIRECT_EXECUTE": "0"}, keep_alive=False,
+            sys.executable, ["-m", "jupyter_notebook_mcp", "--allow-direct-execute", "--allow-media-tools"],
+            env={"JUPYTER_NOTEBOOK_MCP_ALLOW_DIRECT_EXECUTE": "0", "JUPYTER_NOTEBOOK_MCP_ALLOW_MEDIA_TOOLS": "0"},
+            keep_alive=False,
         )
         async with Client(transport) as client:
-            self.assertIn("execute_code", {tool.name for tool in await client.list_tools()})
+            instructions = client.instructions
+            assert instructions is not None
+            tools = {tool.name for tool in await client.list_tools()}
+            for name in ("execute_code", "read_cell_image", "read_cell_audio"):
+                self.assertIn(name, tools)
+                self.assertIn(name, instructions)
 
     async def test_execute_code_env_enables_tool(self) -> None:
         transport = StdioTransport(
@@ -27,6 +33,26 @@ class NotebookStdioTests(NotebookTestCase):
         )
         async with Client(transport) as client:
             self.assertIn("execute_code", {tool.name for tool in await client.list_tools()})
+
+    async def test_allow_media_tools_enables_both_read_only_tools(self) -> None:
+        async with media_client() as client:
+            instructions = client.instructions
+            assert instructions is not None
+            tools = {tool.name: tool for tool in await client.list_tools()}
+            for name in ("read_cell_image", "read_cell_audio"):
+                self.assertIn(name, instructions)
+                annotations = tools[name].annotations
+                assert annotations is not None
+                self.assertIs(annotations.read_only_hint, True)
+
+    async def test_media_tools_env_enables_both_tools(self) -> None:
+        transport = StdioTransport(
+            sys.executable, ["-m", "jupyter_notebook_mcp"],
+            env={"JUPYTER_NOTEBOOK_MCP_ALLOW_MEDIA_TOOLS": " True "}, keep_alive=False,
+        )
+        async with Client(transport) as client:
+            tools = {tool.name for tool in await client.list_tools()}
+            self.assertTrue({"read_cell_image", "read_cell_audio"} <= tools)
 
     async def test_stdio_resources_include_the_notebook_path(self) -> None:
         other = self.directory / "another notebook %.ipynb"
@@ -42,16 +68,16 @@ class NotebookStdioTests(NotebookTestCase):
             for term in (
                 "notebook_overview", "search_cells", "read_cells", "content_hash", "edit_cell", "fresh_kernel",
                 "output_count", "output_indices", "outputs_filtered", "text_mime_types", "kernel_reset", "set_kernel_spec",
-                "read_cell_audio",
             ):
                 self.assertIn(term, instructions)
+            self.assertNotIn("read_cell_audio", instructions)
+            self.assertNotIn("read_cell_image", instructions)
 
             tools = await client.list_tools()
             self.assertEqual(
                 {tool.name for tool in tools},
                 {
-                    "create_notebook", "notebook_overview", "read_cell", "read_cells", "read_cell_audio",
-                    "read_cell_image", "read_cell_output",
+                    "create_notebook", "notebook_overview", "read_cell", "read_cells", "read_cell_output",
                     "search_cells",
                     "add_cell", "edit_cell",
                     "clear_output", "clear_outputs", "move_cell", "remove_cell", "remove_cells", "execute_cell",
@@ -59,8 +85,7 @@ class NotebookStdioTests(NotebookTestCase):
                 },
             )
             read_only = {
-                "notebook_overview", "read_cell", "read_cells", "read_cell_audio", "read_cell_image", "read_cell_output",
-                "search_cells",
+                "notebook_overview", "read_cell", "read_cells", "read_cell_output", "search_cells",
                 "kernel_status",
             }
             additive = {"create_notebook", "add_cell"}

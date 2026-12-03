@@ -7,12 +7,16 @@ from unittest import IsolatedAsyncioTestCase
 from unittest.mock import patch
 
 from fastmcp import Client
-from fastmcp.client.transports import ClientTransport
+from fastmcp.client.transports import ClientTransport, StdioTransport
 
 from jupyter_notebook_mcp._notebook_store import ReadCellResult
 
 Transport = TypeVar("Transport", bound=ClientTransport)
 ResultT = TypeVar("ResultT", bound=object)
+
+
+def media_client() -> Client[StdioTransport]:
+    return Client(StdioTransport(sys.executable, ["-m", "jupyter_notebook_mcp", "--allow-media-tools"], keep_alive=False))
 
 
 def write_notebook(

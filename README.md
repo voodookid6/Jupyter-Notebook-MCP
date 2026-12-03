@@ -77,6 +77,10 @@ jupyter-notebook-mcp-install codex --allow-direct-execute
 
 The same option works with `jupyter-notebook-mcp-install mcp-json` to generate a configuration for manual setup. For an existing manual configuration, add `--allow-direct-execute` to the server's `args` or set `JUPYTER_NOTEBOOK_MCP_ALLOW_DIRECT_EXECUTE` to `1` or `true` in its `env`. Restart the MCP client to apply the change.
 
+### Enable image and audio retrieval
+
+`read_cell_image` and `read_cell_audio` are disabled by default. For clients that support native MCP media, pass `--allow-media-tools` to the installer. In a manual configuration, add the flag to the server's `args` or set `JUPYTER_NOTEBOOK_MCP_ALLOW_MEDIA_TOOLS` to `1` or `true` in its `env`. Restart the MCP client to apply the change. Output previews still list media descriptors.
+
 ## Try it on a notebook
 
 Ask your agent to use a Jupyter notebook for the task.

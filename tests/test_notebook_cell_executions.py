@@ -28,6 +28,7 @@ from tests._support import (
     NotebookTestCase,
     call_cell,
     call_tool_as,
+    media_client,
     output_previews,
     write_notebook,
 )
@@ -261,10 +262,11 @@ class NotebookExecutionTests(NotebookTestCase):
             f"print('x' * {output_length})"
         )
         write_notebook(self.path, source=source)
-        async with Client(mcp) as client:
+        async with media_client() as client:
+            path = {"path": str(self.path)}
+            await client.call_tool("set_kernel_spec", {**path, "python_executable": executable})
             cell = await call_cell(client, "read_cell", self.path, index=0)
             second = await call_tool_as(client, "add_cell", self.path, CellVersion, source=source)
-            path = {"path": str(self.path)}
             single = await client.call_tool("execute_cell", {**path, "index": 0, "content_hash": cell.content_hash})
             batch = await client.call_tool(
                 "execute_cells", {**path, "targets": [{"index": 1, "content_hash": second.content_hash}]},

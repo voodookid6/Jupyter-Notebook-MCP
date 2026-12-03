@@ -2,6 +2,7 @@ from argparse import ArgumentParser
 from dataclasses import asdict
 from json import dumps
 from os import getenv
+from sys import argv
 
 from fastmcp import FastMCP
 from fastmcp.resources import ResourceSecurity
@@ -138,6 +139,45 @@ mcp.tool(interrupt_kernel, annotations=_DESTRUCTIVE)
 mcp.tool(stop_kernel, annotations=_IDEMPOTENT_DESTRUCTIVE)
 
 
+def _env_enabled(name: str) -> bool:
+    return getenv(name, "").strip().lower() in {"1", "true"}
+
+
+def _argv_enabled(flag: str) -> bool:
+    return flag in argv
+
+
+def _configure_optional_tools(*, allow_media: bool = False, allow_direct_execute: bool = False) -> None:
+    instructions = _INSTRUCTIONS
+    if allow_media:
+        mcp.tool(read_cell_image, annotations=_READ_ONLY)
+        mcp.tool(read_cell_audio, annotations=_READ_ONLY)
+        instructions += (
+            "\n\nTo retrieve media, use read_cell_image for descriptors in images or "
+            "read_cell_audio for descriptors in audio. Pass the descriptor's MIME type and "
+            "its output's original index."
+        )
+    if allow_direct_execute:
+        mcp.tool(execute_code, annotations=_EXECUTE)
+        instructions += (
+            "\n\nUse execute_code to send source directly to a notebook's kernel. "
+            "Its outputs are returned as a bounded preview and are held in memory only."
+        )
+    mcp.instructions = instructions
+
+
+_configure_optional_tools(
+    allow_media=(
+        _env_enabled("JUPYTER_NOTEBOOK_MCP_ALLOW_MEDIA_TOOLS")
+        or _argv_enabled("--allow-media-tools")
+    ),
+    allow_direct_execute=(
+        _env_enabled("JUPYTER_NOTEBOOK_MCP_ALLOW_DIRECT_EXECUTE")
+        or _argv_enabled("--allow-direct-execute")
+    ),
+)
+
+
 @mcp.resource(
     CELL_URI_TEMPLATE,
     mime_type="application/json",
@@ -158,22 +198,5 @@ def main() -> None:
         "--allow-media-tools", action="store_true",
         help="Expose the tools that return native MCP image and audio content.",
     )
-    args = parser.parse_args()
-    instructions = _INSTRUCTIONS
-    media_tools_env = getenv("JUPYTER_NOTEBOOK_MCP_ALLOW_MEDIA_TOOLS", "").strip().lower()
-    if args.allow_media_tools or media_tools_env in {"1", "true"}:
-        mcp.tool(read_cell_image, annotations=_READ_ONLY)
-        mcp.tool(read_cell_audio, annotations=_READ_ONLY)
-        instructions += (
-            "\n\nTo retrieve media, use read_cell_image for descriptors in images or "
-            "read_cell_audio for descriptors in audio. Pass the descriptor's MIME type and "
-            "its output's original index."
-        )
-    if args.allow_direct_execute or getenv("JUPYTER_NOTEBOOK_MCP_ALLOW_DIRECT_EXECUTE", "").strip().lower() in {"1", "true"}:
-        mcp.tool(execute_code, annotations=_EXECUTE)
-        instructions += (
-            "\n\nUse execute_code to send source directly to a notebook's kernel. "
-            "Its outputs are returned as a bounded preview and are held in memory only."
-        )
-    mcp.instructions = instructions
+    parser.parse_args() # Validate CLI arguments; tools are configured at import time.
     mcp.run()

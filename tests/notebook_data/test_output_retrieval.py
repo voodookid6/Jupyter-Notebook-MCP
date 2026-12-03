@@ -1,6 +1,8 @@
 import json
+from dataclasses import asdict
 
 from fastmcp import Client
+from mcp.types import TextContent
 
 from jupyter_notebook_mcp.notebook_data.output_formatting import (
     DEFAULT_MAX_OUTPUT_CHARS,
@@ -196,46 +198,174 @@ class NotebookOutputRetrievalTests(NotebookTestCase):
             self.assertEqual(json.loads(data[mime_type]), payload)
             self.assertIsNone(result.structured_content["next_offset"])
 
-    async def test_search_continuation_crosses_from_source_into_output(self) -> None:
-        await self.assert_search_pages((2, 2, 2))
+    async def test_read_cell_output_rejects_continuation_after_output_changes(self) -> None:
+        write_notebook(self.path, output="first output data\n")
+        args = {"path": str(self.path), "cell_id": "existing", "output_index": 0, "length": 6}
+        async with Client(mcp) as client:
+            first = await client.call_tool("read_cell_output", args)
+            assert first.structured_content is not None
+            output_hash = first.structured_content["output_hash"]
+            offset = first.structured_content["next_offset"]
+            self.assertEqual(offset, 6)
+            self.assertIsInstance(output_hash, str)
 
-    async def test_search_continuation_crosses_between_outputs(self) -> None:
-        await self.assert_search_pages((4, 4))
+            write_notebook(self.path, output="other output data\n", execution_count=2)
+            stale = await client.call_tool("read_cell_output", {
+                **args, "offset": offset, "output_hash": output_hash,
+            }, raise_on_error=False)
+            self.assertTrue(stale.is_error)
+            [error] = stale.content
+            assert isinstance(error, TextContent)
+            self.assertIn("Saved output changed", error.text)
 
-    async def test_search_continuation_accepts_a_different_page_limit(self) -> None:
-        await self.assert_search_pages((1, 3, 2))
+            restarted = await client.call_tool("read_cell_output", args)
+            assert restarted.structured_content is not None
+            self.assertEqual(restarted.structured_content["output"]["text"], "other ")
+            self.assertNotEqual(restarted.structured_content["output_hash"], output_hash)
 
-    async def assert_search_pages(self, limits: tuple[int, ...]) -> None:
-        write_notebook(self.path, source="# needle source 1\n# needle source 2", output="needle output 0a\nneedle output 0b\n")
+    async def test_searchable_mime_payloads_can_be_paged_explicitly(self) -> None:
+        html = "<p>HTML needle</p>\n<p>Another HTML needle</p>" + "é\n" * DEFAULT_MAX_OUTPUT_CHARS
+        payload = {"message": "JSON needle", "values": [1, 2]}
+        mime_types = ["text/html", "application/json", "application/vnd.example+json", "model/gltf+json"]
         notebook = json.loads(self.path.read_bytes())
         notebook["cells"][0]["outputs"].append({
-            "output_type": "stream", "name": "stdout", "text": "unmatched\nneedle output 1\n",
+            "output_type": "display_data",
+            "data": {
+                mime_types[0]: html, mime_types[1]: payload,
+                mime_types[2]: {"value": "custom JSON needle"}, mime_types[3]: {"value": "model JSON needle"},
+            },
+            "metadata": {},
         })
         self.path.write_text(json.dumps(notebook), encoding="utf-8")
-        expected = [
-            (None, 1, "# needle source 1"),
-            (None, 2, "# needle source 2"),
-            (0, 1, "needle output 0a"),
-            (0, 2, "needle output 0b"),
-            (1, 2, "needle output 1"),
-        ]
-
         async with Client(mcp) as client:
+            path = str(self.path)
+            search_args = {"path": path, "query": "needle", "search_outputs": True}
+            result = await client.call_tool("search_cells", search_args)
+            assert result.structured_content is not None
+            matches = result.structured_content["matches"]
+            self.assertEqual([match["output_index"] for match in matches], [1] * (len(mime_types) + 1))
+            self.assertEqual([match["mime_type"] for match in matches], [mime_types[0], *mime_types])
+            self.assertEqual([match["line_number"] for match in matches], [1, 2, 2, 2, 2])
             offset = 0
-            for limit in limits:
-                result = await client.call_tool("search_cells", {
-                    "path": str(self.path), "query": "needle", "search_outputs": True, "limit": limit, "offset": offset,
-                })
-                assert result.structured_content is not None
-                page = result.structured_content
-                matches = page["matches"]
-                end = offset + limit
-                self.assertEqual(
-                    [(match["output_index"], match["line_number"], match["line"]) for match in matches],
-                    expected[offset:end],
-                )
-                self.assertTrue(all(match["cell_id"] == "existing" and match["index"] == 0 for match in matches))
-                self.assertIs(page["truncated"], end < len(expected))
-                self.assertEqual(page["next_offset"], end if end < len(expected) else None)
-                offset = page["next_offset"]
+            for expected in matches:
+                page = await client.call_tool("search_cells", {**search_args, "limit": 1, "offset": offset})
+                assert page.structured_content is not None
+                self.assertEqual(page.structured_content["matches"], [expected])
+                offset = page.structured_content["next_offset"]
             self.assertIsNone(offset)
+            args = {"path": path, "cell_id": matches[0]["cell_id"], "output_index": matches[0]["output_index"]}
+
+            default = await client.call_tool("read_cell_output", args)
+            assert default.structured_content is not None
+            self.assertIsNone(default.structured_content["output"])
+            self.assertCountEqual(default.structured_content["text_mime_types"], mime_types)
+
+            first = await client.call_tool("read_cell_output", {**args, "mime_type": "text/html"})
+            self.assertTrue(all(isinstance(item, TextContent) for item in first.content))
+            assert first.structured_content is not None
+            first_page = first.structured_content["output"]
+            self.assertLessEqual(
+                len(json.dumps(first_page, separators=(",", ":"), ensure_ascii=False)), DEFAULT_MAX_OUTPUT_CHARS,
+            )
+            offset = first.structured_content["next_offset"]
+            self.assertEqual(offset, len(first_page["data"]["text/html"]))
+            second = await client.call_tool("read_cell_output", {
+                **args, "mime_type": "text/html", "offset": offset, "max_output_chars": 10_000,
+            })
+            assert second.structured_content is not None
+            self.assertIsNone(second.structured_content["next_offset"])
+            self.assertEqual(first_page["data"]["text/html"] + second.structured_content["output"]["data"]["text/html"], html)
+
+            for mime_type in mime_types[1:]:
+                result = await client.call_tool("read_cell_output", {**args, "mime_type": mime_type})
+                assert result.structured_content is not None
+                self.assertEqual(set(result.structured_content["output"]["data"]), {mime_type})
+                self.assertIn("JSON needle", result.structured_content["output"]["data"][mime_type])
+                self.assertIsNone(result.structured_content["next_offset"])
+
+    async def test_read_cell_can_expand_the_output_preview(self) -> None:
+        output = '"\\' * DEFAULT_MAX_OUTPUT_CHARS + "\n"
+        write_notebook(self.path, output="first stream\n")
+        notebook = json.loads(self.path.read_bytes())
+        notebook["cells"][0]["outputs"].append({"output_type": "stream", "name": "stderr", "text": output})
+        self.path.write_text(json.dumps(notebook), encoding="utf-8")
+        before = self.path.read_bytes()
+        async with Client(mcp) as client:
+            preview = await call_cell(client, "read_cell", self.path, index=0, include_outputs=True)
+            self.assertTrue(preview.outputs_truncated)
+            self.assertFalse(preview.outputs_filtered)
+            limited = output_previews(preview)
+            self.assertLessEqual(
+                len(json.dumps(limited, separators=(",", ":"), ensure_ascii=False)), DEFAULT_MAX_OUTPUT_CHARS,
+            )
+            first, second = limited
+            self.assertEqual(first["text"], "first stream\n")
+            second_text = second["text"]
+            assert isinstance(second_text, str)
+            self.assertTrue(output.startswith(second_text))
+            self.assertTrue(second_text)
+
+            expanded = await call_cell(
+                client, "read_cell", self.path, index=0,
+                include_outputs=True, max_output_chars=5 * DEFAULT_MAX_OUTPUT_CHARS,
+            )
+            self.assertFalse(expanded.outputs_truncated)
+            self.assertEqual([item["text"] for item in output_previews(expanded)], ["first stream\n", output])
+            batch = await client.call_tool(
+                "read_cells", {"path": str(self.path), "indices": [0], "include_outputs": True},
+            )
+            self.assertEqual(batch.structured_content, {"result": [asdict(preview)]})
+            self.assertEqual(self.path.read_bytes(), before)
+
+            notebook["cells"][0]["outputs"].reverse()
+            self.path.write_text(json.dumps(notebook), encoding="utf-8")
+            preview = await call_cell(client, "read_cell", self.path, index=0, include_outputs=True)
+            self.assertTrue(preview.outputs_truncated)
+            large, small = output_previews(preview)
+            self.assertEqual(small["text"], "first stream\n")
+            large_text = large["text"]
+            assert isinstance(large_text, str)
+            self.assertTrue(output.startswith(large_text))
+            self.assertGreater(len(json.dumps(large, separators=(",", ":"))), DEFAULT_MAX_OUTPUT_CHARS * 3 // 4)
+
+    async def test_output_preview_prioritizes_the_final_error(self) -> None:
+        stream_text = "x" * (2 * DEFAULT_MAX_OUTPUT_CHARS)
+        error = {
+            "output_type": "error", "ename": "ValueError", "evalue": "example",
+            "traceback": ["outer frame", "inner frame"],
+        }
+        write_notebook(self.path, output=stream_text)
+        notebook = json.loads(self.path.read_bytes())
+        notebook["cells"][0]["outputs"].append(error)
+        self.path.write_text(json.dumps(notebook), encoding="utf-8")
+        async with Client(mcp) as client:
+            result = await call_cell(client, "read_cell", self.path, index=0, include_outputs=True)
+            self.assertTrue(result.outputs_truncated)
+            self.assertEqual(result.output_indices, [0, 1])
+            stream, actual_error = output_previews(result)
+            preview_text = stream["text"]
+            assert isinstance(preview_text, str)
+            self.assertTrue(preview_text)
+            self.assertLess(len(preview_text), len(stream_text))
+            self.assertEqual(actual_error, error)
+
+            error["traceback"] = ["outer frame", "inner frame " + stream_text]
+            self.path.write_text(json.dumps(notebook), encoding="utf-8")
+            result = await call_cell(client, "read_cell", self.path, index=0, include_outputs=True)
+            self.assertTrue(result.outputs_truncated)
+            self.assertEqual(result.output_indices, [1])
+            [actual_error] = output_previews(result)
+            batch = await client.call_tool(
+                "read_cells", {"path": str(self.path), "indices": [0], "include_outputs": True},
+            )
+            self.assertEqual(batch.structured_content, {"result": [asdict(result)]})
+            self.assertEqual(actual_error["ename"], "ValueError")
+            self.assertEqual(actual_error["evalue"], "example")
+            traceback = actual_error["traceback"]
+            assert isinstance(traceback, list)
+            [frame] = traceback
+            self.assertTrue(frame.startswith("inner frame "))
+            self.assertLess(len(frame), len(error["traceback"][-1]))
+            self.assertLessEqual(
+                len(json.dumps(result.cell["outputs"], separators=(",", ":"))), DEFAULT_MAX_OUTPUT_CHARS,
+            )

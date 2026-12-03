@@ -11,7 +11,6 @@ from fastmcp.tools import Tool, ToolResult
 from mcp.types import CallToolRequestParams, ToolAnnotations
 
 from .kernel_management.kernel_pool import kernel_lifespan
-from .notebook_data.cell_search import search_cells
 from .notebook_data.file_store import CELL_URI_TEMPLATE
 from .tools.execution_tools import (
     NotebookExecutionToolError,
@@ -39,6 +38,7 @@ from .tools.file_tools import (
     remove_cell,
     remove_cells,
 )
+from .tools.search_tools import search_cells
 
 _INSTRUCTIONS = """Work with saved .ipynb files using paths on the server. Start with notebook_overview
 for the notebook structure or search_cells to locate specific text. Use read_cell

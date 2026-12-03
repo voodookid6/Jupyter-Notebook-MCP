@@ -1,4 +1,4 @@
-from collections.abc import AsyncGenerator, AsyncIterator
+from collections.abc import AsyncGenerator
 from contextlib import aclosing
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -169,6 +169,17 @@ async def execute_cell(
     return executed[0]
 
 
+@dataclass(frozen=True)
+class ExecutedCells:
+    result: list[ExecutedCell] = field(metadata={
+        "description": (
+            "One result per processed cell, in first-occurrence order. "
+            "Each cell result can contain multiple entries in `outputs`. "
+            "If execution stops on a cell error, all later targets are omitted."
+        ),
+    })
+
+
 async def execute_cells(
     ctx: Context,
     path: str,
@@ -176,7 +187,7 @@ async def execute_cells(
     *,
     timeout: int = _DEFAULT_TIMEOUT_SECONDS,
     continue_on_error: bool = False,
-) -> AsyncIterator[ExecutedCell]:
+) -> ExecutedCells:
     """Validate all targets, run each cell once in first-occurrence order, and save outputs once. A timeout ends the batch.
 
     Args:
@@ -187,8 +198,7 @@ async def execute_cells(
     async with aclosing(_execute_cells(
         ctx, path, targets, timeout=timeout, continue_on_error=continue_on_error, report_progress=True,
     )) as results:
-        async for result in results:
-            yield result
+        return ExecutedCells([result async for result in results])
 
 
 async def _execute_cells(

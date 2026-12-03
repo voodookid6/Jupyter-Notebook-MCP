@@ -7,7 +7,7 @@ from sys import argv
 from fastmcp import FastMCP
 from fastmcp.resources import ResourceSecurity
 from fastmcp.server.middleware import CallNext, Middleware, MiddlewareContext
-from fastmcp.tools import Tool, ToolResult
+from fastmcp.tools import ToolResult
 from mcp.types import CallToolRequestParams, ToolAnnotations
 
 from .kernel_management.kernel_pool import kernel_lifespan
@@ -119,25 +119,8 @@ mcp.tool(move_cell, annotations=_DESTRUCTIVE)
 mcp.tool(remove_cell, annotations=_DESTRUCTIVE)
 mcp.tool(remove_cells, annotations=_DESTRUCTIVE)
 mcp.tool(set_kernel_spec, annotations=_IDEMPOTENT_DESTRUCTIVE)
-executed_cell_schema = mcp.add_tool(Tool.from_function(execute_cell, annotations=_EXECUTE)).output_schema
-assert executed_cell_schema is not None
-# FastMCP consumes the generator into a list. Wrap it in an MCP structured result.
-mcp.tool(execute_cells, annotations=_EXECUTE, output_schema={
-    "type": "object",
-    "properties": {
-        "result": {
-            "type": "array",
-            "items": executed_cell_schema,
-            "description": (
-                "One result per processed cell, in first-occurrence order. "
-                "Each cell result can contain multiple entries in `outputs`. "
-                "If execution stops on a cell error, all later targets are omitted."
-            ),
-        },
-    },
-    "required": ["result"],
-    "x-fastmcp-wrap-result": True,
-})
+mcp.tool(execute_cell, annotations=_EXECUTE)
+mcp.tool(execute_cells, annotations=_EXECUTE)
 mcp.tool(kernel_status, annotations=_READ_ONLY)
 mcp.tool(interrupt_kernel, annotations=_DESTRUCTIVE)
 mcp.tool(stop_kernel, annotations=_IDEMPOTENT_DESTRUCTIVE)

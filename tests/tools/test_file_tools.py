@@ -556,6 +556,11 @@ class NotebookFileToolTests(NotebookTestCase):
             by_index = {"index": 2, "content_hash": last.content_hash}
             by_id = {"cell_id": first.cell_id, "content_hash": first.content_hash}
             before = self.path.read_bytes()
+            empty = await client.call_tool(
+                "remove_cells", {"path": str(self.path), "targets": []}, raise_on_error=False,
+            )
+            self.assertTrue(empty.is_error)
+            self.assertEqual(self.path.read_bytes(), before)
             for invalid in (
                 {"cell_id": first.cell_id},
                 {**by_id, "content_hash": "stale"},

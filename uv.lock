@@ -764,6 +764,7 @@ dependencies = [
     { name = "markdown-it-py" },
     { name = "nbclient" },
     { name = "nbformat" },
+    { name = "traitlets" },
 ]
 
 [package.dev-dependencies]
@@ -782,6 +783,7 @@ requires-dist = [
     { name = "markdown-it-py", specifier = ">=4.3.0,<5" },
     { name = "nbclient", specifier = ">=0.11.0,<0.12" },
     { name = "nbformat", specifier = ">=5.11.1,<6" },
+    { name = "traitlets", specifier = ">=5.13,<6" },
 ]
 
 [package.metadata.requires-dev]

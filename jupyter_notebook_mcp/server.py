@@ -40,6 +40,9 @@ from .tools.file_tools import (
 )
 from .tools.search_tools import search_cells
 
+_ALLOW_DIRECT_EXECUTE_FLAG = "--allow-direct-execute"
+_ALLOW_MEDIA_TOOLS_FLAG = "--allow-media-tools"
+
 _INSTRUCTIONS = """Work with saved .ipynb files using paths on the server. Start with notebook_overview
 for the notebook structure or search_cells to locate specific text. Use read_cell
 or read_cells to inspect the full source of relevant cells.
@@ -144,10 +147,6 @@ def _env_enabled(name: str) -> bool:
     return getenv(name, "").strip().lower() in {"1", "true"}
 
 
-def _argv_enabled(flag: str) -> bool:
-    return flag in argv
-
-
 def _configure_optional_tools(*, allow_media: bool = False, allow_direct_execute: bool = False) -> None:
     instructions = _INSTRUCTIONS
     if allow_media:
@@ -170,11 +169,11 @@ def _configure_optional_tools(*, allow_media: bool = False, allow_direct_execute
 _configure_optional_tools(
     allow_media=(
         _env_enabled("JUPYTER_NOTEBOOK_MCP_ALLOW_MEDIA_TOOLS")
-        or _argv_enabled("--allow-media-tools")
+        or _ALLOW_MEDIA_TOOLS_FLAG in argv
     ),
     allow_direct_execute=(
         _env_enabled("JUPYTER_NOTEBOOK_MCP_ALLOW_DIRECT_EXECUTE")
-        or _argv_enabled("--allow-direct-execute")
+        or _ALLOW_DIRECT_EXECUTE_FLAG in argv
     ),
 )
 
@@ -192,11 +191,11 @@ async def cell_resource(cell_id: str, path: str) -> str:
 def main() -> None:
     parser = ArgumentParser(allow_abbrev=False)
     parser.add_argument(
-        "--allow-direct-execute", action="store_true",
+        _ALLOW_DIRECT_EXECUTE_FLAG, action="store_true",
         help="Allow code to run in a notebook's kernel without adding a cell.",
     )
     parser.add_argument(
-        "--allow-media-tools", action="store_true",
+        _ALLOW_MEDIA_TOOLS_FLAG, action="store_true",
         help="Expose the tools that return native MCP image and audio content.",
     )
     parser.parse_args() # Validate CLI arguments; tools are configured at import time.

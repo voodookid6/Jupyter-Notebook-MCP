@@ -3,6 +3,7 @@ from dataclasses import dataclass, field
 from difflib import unified_diff
 from io import StringIO
 from pathlib import Path
+from types import MappingProxyType
 from typing import Literal
 from urllib.parse import quote
 
@@ -39,11 +40,11 @@ from ..notebook_data.output_formatting import (
 CELL_URI_TEMPLATE = "notebook://notebooks/{path}/cells/{cell_id}"
 _markdown = MarkdownIt("commonmark")
 
-cell_constructors = {
+_CELL_CONSTRUCTORS = MappingProxyType({
     "code": notebook_format.v4.new_code_cell,
     "markdown": notebook_format.v4.new_markdown_cell,
     "raw": notebook_format.v4.new_raw_cell,
-}
+})
 
 
 @dataclass(frozen=True)
@@ -371,7 +372,7 @@ async def add_cell(
             position = end
         else:
             position = cell_index(cells, index, cell_id)
-        cell = cell_constructors[cell_type](source)
+        cell = _CELL_CONSTRUCTORS[cell_type](source)
         cells.insert(position, cell)
         return cell_version(position, cell)
 
@@ -492,8 +493,6 @@ async def remove_cells(path: str, targets: list[CellTarget]) -> list[RemovedCell
     Args:
         targets: Nonempty list of distinct cells, each with one selector and its current source hash.
     """
-    if not targets:
-        raise ValueError("Provide at least one cell to remove")
     async with open_cells(path, write=True) as (_, cells):
         selected = checked_cells(cells, targets)
         cells[:] = [cell for position, cell in enumerate(cells) if position not in selected]

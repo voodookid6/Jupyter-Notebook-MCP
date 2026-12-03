@@ -2,10 +2,11 @@ from base64 import b64decode, b64encode
 from dataclasses import dataclass, field
 from difflib import unified_diff
 from io import StringIO
+from typing import Literal
 
 from fastmcp.tools import ToolResult
 from markdown_it import MarkdownIt
-from mcp.types import ImageContent
+from mcp.types import AudioContent, ImageContent
 
 from ._notebook_store import (
     DEFAULT_MAX_OUTPUT_CHARS,
@@ -26,6 +27,7 @@ from ._notebook_store import (
     notebook_format,
     open_cells,
     read_cell_result,
+    saved_audio_data,
 )
 
 _markdown = MarkdownIt("commonmark")
@@ -124,7 +126,7 @@ async def read_cell(
     Args:
         index: Zero-based cell position.
         cell_id: Cell ID.
-        include_outputs: Include saved text, errors, and image descriptors.
+        include_outputs: Include saved text and errors plus descriptors for images and audio.
         max_output_chars: Compact output JSON character budget, at least 2.
     """
     if max_output_chars < 2:
@@ -219,24 +221,57 @@ async def read_cell_image(
         index: Zero-based cell position.
         cell_id: Cell ID.
     """
-    if not mime_type.startswith("image/"):
-        raise ValueError("An image MIME type is required")
+    encoded = await _read_media_data(path, output_index, mime_type, index, cell_id, "image")
+    return ToolResult(content=[ImageContent(type="image", mime_type=mime_type, data=encoded)])
+
+
+async def read_cell_audio(
+    path: str,
+    output_index: int,
+    mime_type: str,
+    index: int | None = None,
+    cell_id: str | None = None,
+) -> ToolResult:
+    """Retrieve one saved audio clip as native MCP audio. Provide exactly one cell selector.
+
+    Supports saved audio MIME payloads and embedded HTML audio.
+
+    Args:
+        output_index: Original zero-based index from output_indices for a saved audio descriptor.
+        mime_type: Exact MIME type from the audio descriptor.
+        index: Zero-based cell position.
+        cell_id: Cell ID.
+    """
+    encoded = await _read_media_data(path, output_index, mime_type, index, cell_id, "audio")
+    return ToolResult(content=[AudioContent(type="audio", mime_type=mime_type, data=encoded)])
+
+
+async def _read_media_data(
+    path: str,
+    output_index: int,
+    mime_type: str,
+    index: int | None,
+    cell_id: str | None,
+    media_type: Literal["image", "audio"],
+) -> str:
+    if not mime_type.startswith(f"{media_type}/"):
+        raise ValueError(f"An {media_type} MIME type is required")
     async with open_cells(path) as (_, cells):
         position = cell_index(cells, index, cell_id)
-        image = cell_output_at(cells[position], position, output_index).get("data", {}).get(mime_type)
-        if not isinstance(image, str) or not image:
-            raise ValueError(f"Output {output_index} has no saved {mime_type} image")
+        data: dict[str, object] = cell_output_at(cells[position], position, output_index).get("data", {})
+        payload = saved_audio_data(data).get(mime_type) if media_type == "audio" else data.get(mime_type)
+        if not isinstance(payload, str) or not payload:
+            raise ValueError(f"Output {output_index} has no saved {mime_type} {media_type}")
 
     if mime_type == "image/svg+xml":
-        encoded = b64encode(image.encode("utf-8")).decode("ascii")
-    else:
-        encoded = "".join(image.split())
-        try:
-            if not b64decode(encoded, validate=True):
-                raise ValueError("Empty image data")
-        except ValueError as error:
-            raise ValueError(f"Output {output_index} has invalid base64 for {mime_type}") from error
-    return ToolResult(content=[ImageContent(type="image", mime_type=mime_type, data=encoded)])
+        return b64encode(payload.encode("utf-8")).decode("ascii")
+    encoded = "".join(payload.split())
+    try:
+        if not b64decode(encoded, validate=True):
+            raise ValueError(f"Empty {media_type} data")
+    except ValueError as error:
+        raise ValueError(f"Output {output_index} has invalid base64 for {mime_type}") from error
+    return encoded
 
 
 async def add_cell(

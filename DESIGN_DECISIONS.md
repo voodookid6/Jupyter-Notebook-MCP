@@ -22,7 +22,7 @@ The existing locking, validation and save checks are intended to make conflicts 
 
 When an agent chooses to execute or read multiple cells, it knows how many cells it is requesting and the output allowance for each one. The potential output size is therefore predictable from its own request. A per-cell budget also gives each cell a fair opportunity to communicate its result, independently of how much output other cells produce. A shared batch budget could make the information returned for one cell depend on unrelated cells in the same request.
 
-Previews preserve original output indices so an agent can retrieve richer text or an image explicitly without expanding every preview. Read, mutation and execution results use separate shapes so edits and execution avoid echoing full source the agent already has.
+Previews preserve original output indices so an agent can retrieve richer text, images, or audio explicitly without expanding every preview. Read, mutation and execution results use separate shapes so edits and execution avoid echoing full source the agent already has.
 
 ### Notebook navigation
 

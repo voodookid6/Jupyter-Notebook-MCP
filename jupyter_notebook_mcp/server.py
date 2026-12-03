@@ -31,6 +31,7 @@ from .notebook_file_tools import (
     move_cell,
     notebook_overview,
     read_cell,
+    read_cell_audio,
     read_cell_image,
     read_cell_output,
     read_cells,
@@ -72,8 +73,9 @@ preview can still be fetched if its index is below output_count.
 If outputs_filtered is true, the preview may omit some representations.
 Use read_cell_output to page through saved text and list its text_mime_types.
 For search matches with a mime_type, pass it to read_cell_output along with
-output_index. When you need an image itself, give read_cell_image the descriptor's
-MIME type and its output's original index."""
+output_index. To retrieve media, use read_cell_image for descriptors in images or
+read_cell_audio for descriptors in audio. Pass the descriptor's MIME type and
+its output's original index."""
 
 
 class _ExecutionTimeoutMiddleware(Middleware):
@@ -106,6 +108,7 @@ mcp.tool(read_cell, annotations=_READ_ONLY)
 mcp.tool(read_cells, annotations=_READ_ONLY)
 mcp.tool(read_cell_output, annotations=_READ_ONLY)
 mcp.tool(read_cell_image, annotations=_READ_ONLY)
+mcp.tool(read_cell_audio, annotations=_READ_ONLY)
 mcp.tool(search_cells, annotations=_READ_ONLY)
 mcp.tool(add_cell, annotations=_ADD)
 mcp.tool(edit_cell, annotations=_IDEMPOTENT_DESTRUCTIVE)

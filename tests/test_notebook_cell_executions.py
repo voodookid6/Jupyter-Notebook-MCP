@@ -1,5 +1,6 @@
 import asyncio
 import json
+from base64 import b64decode
 from collections import deque
 from os import environ, name
 from pathlib import Path
@@ -11,7 +12,7 @@ from venv import EnvBuilder
 from fastmcp import Client
 from jupyter_client.asynchronous.client import AsyncKernelClient
 from jupyter_client.manager import AsyncKernelManager
-from mcp.types import TextContent
+from mcp.types import AudioContent, TextContent
 from nbclient import NotebookClient
 from nbformat import NotebookNode
 
@@ -252,9 +253,11 @@ class NotebookExecutionTests(NotebookTestCase):
         output_length = 2 * DEFAULT_MAX_OUTPUT_CHARS
         svg = '<svg xmlns="http://www.w3.org/2000/svg"><text>plot</text></svg>'
         source = (
-            "from IPython.display import display\n"
+            "from IPython.display import Audio, display\n"
             f"display({{'text/html': 'y' * {output_length}}}, raw=True)\n"
-            f"display({{'text/plain': 'plot', 'image/svg+xml': {svg!r}}}, raw=True)\n"
+            "audio = Audio([0, 1], rate=8000)\n"
+            f"display({{'text/plain': 'plot', 'image/svg+xml': {svg!r}, "
+            "'text/html': audio._repr_html_()}, raw=True)\n"
             f"print('x' * {output_length})"
         )
         write_notebook(self.path, source=source)
@@ -279,6 +282,7 @@ class NotebookExecutionTests(NotebookTestCase):
                 descriptor, preview = outputs
                 self.assertEqual(descriptor["data"], {"text/plain": "plot"})
                 self.assertEqual(descriptor["images"], [{"mime_type": "image/svg+xml"}])
+                self.assertEqual(descriptor["audio"], [{"mime_type": "audio/wav"}])
                 self.assertTrue(preview["text"])
                 saved = await call_cell(
                     client, "read_cell", self.path, index=result["index"],
@@ -294,6 +298,16 @@ class NotebookExecutionTests(NotebookTestCase):
                 stored = json.loads(self.path.read_bytes())["cells"][result["index"]]["outputs"]
                 self.assertEqual("".join(stored[0]["data"]["text/html"]), "y" * output_length)
                 self.assertEqual("".join(stored[1]["data"]["image/svg+xml"]), svg)
+                audio = await client.call_tool("read_cell_audio", {
+                    **path, "index": result["index"], "output_index": 1, "mime_type": "audio/wav",
+                })
+                [clip] = audio.content
+                assert isinstance(clip, AudioContent)
+                self.assertEqual(clip.mime_type, "audio/wav")
+                self.assertIn(f"data:audio/wav;base64,{clip.data}", "".join(stored[1]["data"]["text/html"]))
+                wav = b64decode(clip.data)
+                self.assertEqual(wav[:4], b"RIFF")
+                self.assertEqual(wav[8:12], b"WAVE")
 
     async def test_execution_prioritizes_the_last_display_over_all_earlier_displays(self) -> None:
         output_length = 2 * DEFAULT_MAX_OUTPUT_CHARS

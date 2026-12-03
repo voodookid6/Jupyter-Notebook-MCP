@@ -38,7 +38,7 @@ class NotebookExecutionToolError(ToolError):
 @dataclass(frozen=True)
 class ExecutedCell(CellReference):
     outputs: list[dict[str, object]] = field(metadata={
-        "description": "Bounded preview of the cell's saved outputs. May contain multiple text, error, or image descriptor entries.",
+        "description": "Bounded preview of the cell's saved outputs. May contain multiple entries for text, errors, images, or audio.",
     })
     outputs_truncated: bool = field(
         metadata={"description": "True if the preview budget clipped or omitted an output."},

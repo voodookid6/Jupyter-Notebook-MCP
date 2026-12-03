@@ -42,6 +42,7 @@ class NotebookStdioTests(NotebookTestCase):
             for term in (
                 "notebook_overview", "search_cells", "read_cells", "content_hash", "edit_cell", "fresh_kernel",
                 "output_count", "output_indices", "outputs_filtered", "text_mime_types", "kernel_reset", "set_kernel_spec",
+                "read_cell_audio",
             ):
                 self.assertIn(term, instructions)
 
@@ -49,7 +50,8 @@ class NotebookStdioTests(NotebookTestCase):
             self.assertEqual(
                 {tool.name for tool in tools},
                 {
-                    "create_notebook", "notebook_overview", "read_cell", "read_cells", "read_cell_image", "read_cell_output",
+                    "create_notebook", "notebook_overview", "read_cell", "read_cells", "read_cell_audio",
+                    "read_cell_image", "read_cell_output",
                     "search_cells",
                     "add_cell", "edit_cell",
                     "clear_output", "clear_outputs", "move_cell", "remove_cell", "remove_cells", "execute_cell",
@@ -57,7 +59,8 @@ class NotebookStdioTests(NotebookTestCase):
                 },
             )
             read_only = {
-                "notebook_overview", "read_cell", "read_cells", "read_cell_image", "read_cell_output", "search_cells",
+                "notebook_overview", "read_cell", "read_cells", "read_cell_audio", "read_cell_image", "read_cell_output",
+                "search_cells",
                 "kernel_status",
             }
             additive = {"create_notebook", "add_cell"}

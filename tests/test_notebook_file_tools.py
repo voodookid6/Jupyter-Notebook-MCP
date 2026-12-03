@@ -7,7 +7,7 @@ from threading import Event
 from unittest.mock import Mock, call, patch
 
 from fastmcp import Client
-from mcp.types import ImageContent, TextContent
+from mcp.types import AudioContent, ImageContent, TextContent
 from nbformat import NotebookNode
 
 from jupyter_notebook_mcp import _cell_search
@@ -591,7 +591,8 @@ class NotebookFileToolTests(NotebookTestCase):
             self.assertEqual(outputs[1:], [
                 {"output_type": "display_data", "data": {}, "metadata": {},
                  "images": [{"mime_type": "image/png"}, {"mime_type": "image/svg+xml"}]},
-                {"output_type": "execute_result", "data": {"text/plain": "plot"}, "metadata": {}, "execution_count": 1},
+                {"output_type": "execute_result", "data": {"text/plain": "plot"}, "metadata": {}, "execution_count": 1,
+                 "audio": [{"mime_type": "audio/wav"}]},
             ])
             batch = await client.call_tool("read_cells", {
                 "path": str(self.path), "indices": [0, 1], "include_outputs": True,
@@ -634,6 +635,46 @@ class NotebookFileToolTests(NotebookTestCase):
                     result = await client.call_tool("read_cell_image", {**args, **invalid}, raise_on_error=False)
                     self.assertTrue(result.is_error)
                     self.assertTrue(all(isinstance(item, TextContent) for item in result.content))
+
+        self.assertEqual(self.path.read_bytes(), before)
+
+    async def test_read_cell_audio_returns_native_content_for_an_audio_only_output(self) -> None:
+        notebook = json.loads(self.path.read_bytes())
+        notebook["cells"][0]["outputs"].append({
+            "output_type": "display_data",
+            "data": {"audio/wav": ["UklG\n", "Rg=="], "audio/ogg": "invalid!"},
+            "metadata": {},
+        })
+        self.path.write_text(json.dumps(notebook), encoding="utf-8")
+        before = self.path.read_bytes()
+
+        async with Client(mcp) as client:
+            args = {"path": str(self.path), "index": 0, "output_index": 1}
+            cell = await call_cell(client, "read_cell", self.path, index=0, include_outputs=True)
+            self.assertEqual(cell.output_indices, [0, 1])
+            self.assertTrue(cell.outputs_filtered)
+            expected = {
+                "output_type": "display_data", "data": {}, "metadata": {},
+                "audio": [{"mime_type": "audio/wav"}, {"mime_type": "audio/ogg"}],
+            }
+            self.assertEqual(output_previews(cell)[1], expected)
+            page = await client.call_tool("read_cell_output", args)
+            assert page.structured_content is not None
+            self.assertEqual(page.structured_content["output"], expected)
+            self.assertEqual(page.structured_content["text_mime_types"], [])
+            self.assertIsNone(page.structured_content["next_offset"])
+
+            audio = await client.call_tool("read_cell_audio", {**args, "mime_type": "audio/wav"})
+            self.assertIsNone(audio.structured_content)
+            self.assertEqual(audio.content, [AudioContent(type="audio", mime_type="audio/wav", data="UklGRg==")])
+
+            for invalid in (
+                {}, {"mime_type": "image/png"}, {"mime_type": "audio/mpeg"}, {"mime_type": "audio/ogg"},
+                {"mime_type": "audio/wav", "output_index": -1},
+            ):
+                with self.subTest(invalid=invalid):
+                    result = await client.call_tool("read_cell_audio", {**args, **invalid}, raise_on_error=False)
+                    self.assertTrue(result.is_error)
 
         self.assertEqual(self.path.read_bytes(), before)
 

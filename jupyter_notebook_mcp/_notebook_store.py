@@ -1,4 +1,5 @@
 import logging
+import re
 from asyncio import CancelledError, Lock, create_task
 from base64 import urlsafe_b64encode
 from collections.abc import AsyncGenerator, Sequence
@@ -6,6 +7,7 @@ from contextlib import asynccontextmanager
 from copy import deepcopy
 from dataclasses import dataclass, field
 from hashlib import blake2s
+from html.parser import HTMLParser
 from json import JSONEncoder, dumps
 from os import fstat, fsync
 from pathlib import Path
@@ -55,6 +57,8 @@ CellType = Literal["code", "markdown", "raw"]
 CELL_URI_TEMPLATE = "notebook://notebooks/{path}/cells/{cell_id}"
 DEFAULT_MAX_OUTPUT_CHARS = 1000
 _output_encoder = JSONEncoder(ensure_ascii=False, separators=(",", ":"))
+_audio_tag = re.compile(r"<audio(?=[\s/>])", re.IGNORECASE)
+_audio_data_uri = re.compile(r"data:(audio/[^;,\s]+);base64,", re.IGNORECASE)
 
 
 @dataclass(frozen=True)
@@ -89,7 +93,7 @@ class ReadCellResult(CellVersion):
 class ReadCellOutput(CellReference):
     output_index: int = field(metadata={"description": "Original zero-based position in the saved outputs."})
     output: dict[str, object] | None = field(
-        metadata={"description": "Text, error text, or image descriptors. Null if no preview is available."},
+        metadata={"description": "Text, error text, and image or audio descriptors. Null if no preview is available."},
     )
     offset: int = field(metadata={"description": "Requested zero-based text character offset before JSON escaping."})
     next_offset: int | None = field(metadata={"description": "Offset for the next page, or null at the end of the text."})
@@ -357,6 +361,44 @@ def textual_output_mime(mime_type: str, value: object) -> str:
     raise ValueError(f"Expected text for MIME type {mime_type!r}")
 
 
+class _EmbeddedAudioParser(HTMLParser):
+    def __init__(self, audio: dict[str, str]) -> None:
+        super().__init__()
+        self.audio = audio
+        self.in_audio = False
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if tag == "audio":
+            self.in_audio = True
+        if self.in_audio and tag in {"audio", "source"}:
+            src = dict(attrs).get("src") or ""
+            match = _audio_data_uri.match(src)
+            if match and len(src) > match.end():
+                self.audio.setdefault(match[1].lower(), src[match.end():])
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag == "audio":
+            self.in_audio = False
+
+
+def saved_audio_data(data: dict[str, object]) -> dict[str, str]:
+    audio = {
+        mime: value for mime, value in data.items()
+        if mime.startswith("audio/") and isinstance(value, str) and value
+    }
+    # IPython.display.Audio wraps an embedded clip in HTML.
+    html = data.get("text/html")
+    if isinstance(html, str) and _audio_tag.search(html):
+        parser = _EmbeddedAudioParser(audio)
+        try:
+            parser.feed(html)
+            parser.close()
+        except AssertionError:
+            # Older HTMLParser versions can reject malformed declarations.
+            pass
+    return audio
+
+
 def _previewable_output(output: NotebookNode, mime_type: str | None = None) -> dict[str, object] | None:
     output_type = output["output_type"]
     if output_type == "stream":
@@ -370,6 +412,7 @@ def _previewable_output(output: NotebookNode, mime_type: str | None = None) -> d
         return None
 
     data: dict[str, object] = output["data"]
+    media: dict[str, list[dict[str, str]]] = {}
     if mime_type is None:
         mime_type = "text/plain"
         text = data.get(mime_type)
@@ -377,10 +420,14 @@ def _previewable_output(output: NotebookNode, mime_type: str | None = None) -> d
             {"mime_type": mime} for mime, value in data.items()
             if mime.startswith("image/") and isinstance(value, str) and value
         ]
+        if images:
+            media["images"] = images
+        audio = saved_audio_data(data)
+        if audio:
+            media["audio"] = [{"mime_type": mime} for mime in audio]
     else:
         text = textual_output_mime(mime_type, data[mime_type])
-        images = []
-    if not isinstance(text, str) and not images:
+    if not isinstance(text, str) and not media:
         return None
     preview: dict[str, object] = {
         "output_type": output_type,
@@ -389,8 +436,7 @@ def _previewable_output(output: NotebookNode, mime_type: str | None = None) -> d
     }
     if output_type == "execute_result":
         preview["execution_count"] = output["execution_count"]
-    if images:
-        preview["images"] = images
+    preview.update(media)
     return preview
 
 

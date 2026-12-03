@@ -66,12 +66,18 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("client", choices=(*CLI_CLIENTS, *FILE_CLIENTS, "mcp-json"))
     parser.add_argument("--config", type=Path, help="Override the Cursor or Claude Desktop JSON config path")
+    parser.add_argument(
+        "--allow-direct-execute", action="store_true",
+        help="Let the registered server run code in a notebook's kernel without adding a cell.",
+    )
     args = parser.parse_args()
     if args.config and args.client not in FILE_CLIENTS:
         parser.error("--config is only available for Cursor and Claude Desktop")
 
     command = sys.executable
     arguments = ["-P", "-m", "jupyter_notebook_mcp"]
+    if args.allow_direct_execute:
+        arguments.append("--allow-direct-execute")
     try:
         if args.client in CLI_CLIENTS:
             register_with_cli(args.client, command, arguments)

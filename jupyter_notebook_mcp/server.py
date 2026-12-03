@@ -1,5 +1,7 @@
+from argparse import ArgumentParser
 from dataclasses import asdict
 from json import dumps
+from os import getenv
 
 from fastmcp import FastMCP
 from fastmcp.resources import ResourceSecurity
@@ -14,6 +16,7 @@ from .notebook_cell_executions import (
     NotebookExecutionToolError,
     execute_cell,
     execute_cells,
+    execute_code,
     interrupt_kernel,
     kernel_status,
     set_kernel_spec,
@@ -147,4 +150,16 @@ async def cell_resource(cell_id: str, path: str) -> str:
 
 
 def main() -> None:
+    parser = ArgumentParser(allow_abbrev=False)
+    parser.add_argument(
+        "--allow-direct-execute", action="store_true",
+        help="Allow code to run in a notebook's kernel without adding a cell.",
+    )
+    args = parser.parse_args()
+    if args.allow_direct_execute or getenv("JUPYTER_NOTEBOOK_MCP_ALLOW_DIRECT_EXECUTE", "").strip().lower() in {"1", "true"}:
+        mcp.tool(execute_code, annotations=_EXECUTE)
+        mcp.instructions = _INSTRUCTIONS + (
+            "\n\nUse execute_code to send source directly to a notebook's kernel. "
+            "Its outputs are returned as a bounded preview and are held in memory only."
+        )
     mcp.run()

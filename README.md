@@ -59,6 +59,18 @@ For Claude Code, Codex, or Gemini CLI, the client's command must be on your `PAT
 
 For another MCP client or manual setup, run `jupyter-notebook-mcp-install mcp-json` and use the printed `command` and `args` to add a stdio server. For Cursor or Claude Desktop, add `--config PATH` to the installer command if you use a custom config file. Reopen your client after registering.
 
+### Allow direct code execution
+
+Direct execution lets the agent run code in the notebook's kernel without adding a cell. A less capable model may use it for essential steps it should save as cells, leaving the finished notebook incomplete and hard to rerun.
+
+Direct execution is disabled by default. Add `--allow-direct-execute` to the installer command for your client. For example, to enable it in Codex, run
+
+```sh
+jupyter-notebook-mcp-install codex --allow-direct-execute
+```
+
+The same option works with `jupyter-notebook-mcp-install mcp-json` to generate a configuration for manual setup. For an existing manual configuration, add `--allow-direct-execute` to the server's `args` or set `JUPYTER_NOTEBOOK_MCP_ALLOW_DIRECT_EXECUTE` to `1` or `true` in its `env`. Restart the MCP client to apply the change.
+
 ## Try it on a notebook
 
 Ask your agent to use a Jupyter notebook for the task.

@@ -24,7 +24,7 @@ from nbformat import NotebookNode
 
 from ._async_utils import wait_for_task
 from ._kernel_stderr import KernelStderr
-from ._notebook_store import cell_identifier, notebook_cells
+from ._notebook_store import cell_identifier, cell_source, notebook_cells
 
 _logger = logging.getLogger(__name__)
 _PYTHON_SETTING = "JUPYTER_NOTEBOOK_MCP_PYTHON_EXECUTABLE"
@@ -42,6 +42,7 @@ _IDLE_SHUTDOWN_RETRY_SECONDS = 1.0
 _MAX_IDLE_SHUTDOWN_RETRY_SECONDS = 60.0
 _INTERRUPT_TIMEOUT_SECONDS = 5
 _TIMEOUT_REPLY = object()
+_UNSAVED_CODE_INDEX = -1
 
 
 class KernelCellTimeout(CellTimeoutError):
@@ -183,6 +184,53 @@ class _NotebookClient(NotebookClient):
         )
         self._cell_idle = False
         self._interrupt_pending = False
+        self._unsaved_code: NotebookNode | None = None
+
+    async def async_execute_code(self, capture: NotebookNode) -> None:
+        """Send source directly and use NBClient's polling to collect its outputs."""
+        client = self.kc
+        assert isinstance(client, AsyncKernelClient)
+        self._cell_idle = False
+        self.clear_before_next_output = False
+        msg_id = client.execute(cell_source(capture), allow_stdin=False)
+        # Display IDs for direct execution belong to this request's output buffer.
+        saved_display_ids = self._display_id_map
+        self._display_id_map = {}
+        self._unsaved_code = capture
+        alive_task = asyncio.create_task(self._async_poll_kernel_alive())
+        output_task = asyncio.create_task(self._async_poll_output_msg(msg_id, capture, _UNSAVED_CODE_INDEX))
+        reply_task = asyncio.create_task(
+            self._async_poll_for_reply(msg_id, capture, self.timeout, output_task, alive_task),
+        )
+        self.task_poll_for_reply = reply_task
+        try:
+            reply = await reply_task
+            await self._check_cell_completion(cell=capture, cell_index=_UNSAVED_CODE_INDEX, execute_reply=reply)
+            await self._check_raise_for_error(capture, _UNSAVED_CODE_INDEX, reply)
+        except asyncio.CancelledError:
+            if alive_task.done() and not alive_task.cancelled():
+                raise DeadKernelError("Kernel died") from None
+            raise
+        finally:
+            alive_task.cancel()
+            output_task.cancel()
+            await asyncio.gather(alive_task, output_task, return_exceptions=True)
+            self._unsaved_code = None
+            self._display_id_map = saved_display_ids
+
+    def _update_display_id(self, display_id: str, msg: dict[str, object]) -> None:
+        cell = self._unsaved_code
+        if cell is None:
+            super()._update_display_id(display_id, msg)
+            return
+        # Direct execution only updates outputs collected for this request.
+        content = msg["content"]
+        assert isinstance(content, dict)
+        cell_map: dict[int, list[int]] = self._display_id_map.get(display_id, {})
+        for index in cell_map.get(_UNSAVED_CODE_INDEX, []):
+            output = cell.outputs[index]
+            output["data"] = content["data"]
+            output["metadata"] = content["metadata"]
 
     async def interrupt_cell(self, manager: AsyncKernelManager) -> bool:
         reply = self.task_poll_for_reply

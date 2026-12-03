@@ -16,7 +16,7 @@ from nbclient import NotebookClient
 from nbformat import NotebookNode
 
 from jupyter_notebook_mcp._notebook_store import DEFAULT_MAX_OUTPUT_CHARS, CellVersion
-from jupyter_notebook_mcp.notebook_cell_executions import ExecutedCell
+from jupyter_notebook_mcp.notebook_cell_executions import ExecutedCell, execute_code
 from jupyter_notebook_mcp.notebook_file_tools import EditedCell
 from jupyter_notebook_mcp.server import mcp
 from tests._support import (
@@ -37,6 +37,54 @@ def _plain_text(output: dict[str, object]) -> str:
 
 
 class NotebookExecutionTests(NotebookTestCase):
+    async def test_execute_code_runs_multiline_source_in_the_notebook_kernel(self) -> None:
+        write_notebook(self.path, source="print(value * 2)")
+        original = self.path.read_bytes()
+        tool = mcp.add_tool(execute_code)
+        self.addCleanup(mcp.local_provider.remove_tool, tool.name)
+        async with Client(mcp) as client:
+            path_args = {"path": str(self.path)}
+            result = await client.call_tool("execute_code", {**path_args, "code": "value = 21\nprint(value)"})
+            assert result.structured_content is not None
+            self.assertIs(result.structured_content["fresh_kernel"], True)
+            self.assertIs(result.structured_content["failed"], False)
+            self.assertEqual(result.structured_content["outputs"][0]["text"], "21\n")
+
+            blank = await client.call_tool("execute_code", {**path_args, "code": " \n\t"})
+            assert blank.structured_content is not None
+            self.assertIs(blank.structured_content["failed"], False)
+            self.assertNotIn("skipped", blank.structured_content)
+
+            result = await client.call_tool("execute_code", {**path_args, "code": (
+                "from IPython.display import display\n"
+                "handle = display('before', display_id=True)\n"
+                "handle.update('after')\n"
+                "raise ValueError('example')"
+            )})
+            assert result.structured_content is not None
+            self.assertIs(result.structured_content["failed"], True)
+            display, error = result.structured_content["outputs"]
+            self.assertEqual(display["data"]["text/plain"], "'after'")
+            self.assertEqual(error["ename"], "ValueError")
+            self.assertEqual(self.path.read_bytes(), original)
+
+            cell = await call_cell(client, "read_cell", self.path, index=0)
+            result = await client.call_tool("execute_cell", {**path_args, "index": 0, "content_hash": cell.content_hash})
+            assert result.structured_content is not None
+            self.assertIs(result.structured_content["fresh_kernel"], False)
+            self.assertEqual(result.structured_content["outputs"][0]["text"], "42\n")
+
+            saved = self.path.read_bytes()
+            result = await client.call_tool("execute_code", {
+                **path_args, "code": "import time\nprint('partial', flush=True)\nwhile True:\n    time.sleep(0.05)",
+                "timeout": 2,
+            }, timeout=15, raise_on_error=False)
+            self.assertTrue(result.is_error)
+            assert result.structured_content is not None
+            self.assertEqual(result.structured_content["error"], "execution_timeout")
+            self.assertEqual(result.structured_content["outputs"][0]["text"], "partial\n")
+            self.assertEqual(self.path.read_bytes(), saved)
+
     async def test_execution_uses_the_client_python(self) -> None:
         environment = self.directory / "client environment"
         await asyncio.to_thread(EnvBuilder(with_pip=False).create, environment)

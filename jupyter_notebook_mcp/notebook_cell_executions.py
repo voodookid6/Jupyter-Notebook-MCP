@@ -11,6 +11,7 @@ from nbformat import NotebookNode
 
 from ._kernel_pool import KernelCellTimeout, KernelPool, KernelStatus
 from ._notebook_store import (
+    CellOutputPreview,
     CellReference,
     CellTarget,
     cell_identifier,
@@ -56,6 +57,12 @@ class ExecutedCell(CellReference):
     )
 
 
+@dataclass(frozen=True, kw_only=True)
+class ExecutedCode(CellOutputPreview):
+    fresh_kernel: bool = field(metadata={"description": "True when this call started the kernel."})
+    failed: bool = field(metadata={"description": "True when the kernel reported an execution error."})
+
+
 @dataclass(frozen=True)
 class KernelSelection:
     python_executable: str | None
@@ -96,6 +103,41 @@ async def set_kernel_spec(
     if isinstance(selection, Path):
         return KernelSelection(str(selection), None)
     return KernelSelection(None, selection)
+
+
+async def execute_code(
+    ctx: Context, path: str, code: str, *, timeout: int = _DEFAULT_TIMEOUT_SECONDS,
+) -> ExecutedCode:
+    """Send source directly to the notebook's kernel and return a bounded output preview.
+
+    Args:
+        path: Path to the saved notebook whose kernel should run the code.
+        code: Complete source to run in one kernel request. May span multiple lines.
+        timeout: Maximum time in seconds to wait for the execution reply.
+    """
+    if timeout <= 0:
+        raise ValueError("Cell timeout must be a positive number of seconds")
+    async with open_notebook(path) as (notebook_path, notebook):
+        capture = NotebookNode(source=code, metadata={}, outputs=[])
+        pool = _kernel_pool(ctx)
+        timed_out: KernelCellTimeout | None = None
+        failed = False
+        async with pool.use_kernel(notebook_path, notebook) as (client, started):
+            client.timeout = timeout
+            try:
+                await client.async_execute_code(capture)
+            except KernelCellTimeout as error:
+                timed_out = error
+            except CellExecutionError:
+                failed = True
+
+        if timed_out is not None:
+            raise await _execution_timeout(pool, notebook_path, capture, timed_out, started) from timed_out
+        return ExecutedCode(
+            fresh_kernel=started,
+            failed=failed,
+            **asdict(cell_output_preview(capture)),
+        )
 
 
 async def execute_cell(
@@ -198,25 +240,32 @@ async def _execute_cells(
 
         if timed_out is not None:
             index, cell, error = timed_out
-            kernel_reset = False
-            recovery = "The interrupt completed and the kernel was kept."
-            if error.interrupt_timed_out:
-                try:
-                    await pool.stop(notebook_path)
-                except Exception as stop_error:
-                    recovery = f"The interrupt timed out and kernel shutdown failed.\n{stop_error}"
-                else:
-                    kernel_reset = True
-                    recovery = "The interrupt timed out. The kernel was stopped and its in-memory state was lost."
-            details: dict[str, object] = {
-                "error": "execution_timeout",
-                "index": index,
-                "cell_id": cell_identifier(cell),
-                "fresh_kernel": started,
-                "kernel_reset": kernel_reset,
-                **asdict(cell_output_preview(cell)),
-            }
-            raise NotebookExecutionToolError(f"{error}\n{recovery}", details) from error
+            raise await _execution_timeout(pool, notebook_path, cell, error, started, index=index) from error
+
+
+async def _execution_timeout(
+    pool: KernelPool, notebook_path: Path, cell: NotebookNode, error: KernelCellTimeout, started: bool,
+    *, index: int | None = None,
+) -> NotebookExecutionToolError:
+    kernel_reset = False
+    recovery = "The interrupt completed and the kernel was kept."
+    if error.interrupt_timed_out:
+        try:
+            await pool.stop(notebook_path)
+        except Exception as stop_error:
+            recovery = f"The interrupt timed out and kernel shutdown failed.\n{stop_error}"
+        else:
+            kernel_reset = True
+            recovery = "The interrupt timed out. The kernel was stopped and its in-memory state was lost."
+    details: dict[str, object] = {
+        "error": "execution_timeout",
+        "fresh_kernel": started,
+        "kernel_reset": kernel_reset,
+        **asdict(cell_output_preview(cell)),
+    }
+    if index is not None:
+        details.update(index=index, cell_id=cell_identifier(cell))
+    return NotebookExecutionToolError(f"{error}\n{recovery}", details)
 
 
 async def kernel_status(ctx: Context, path: str) -> KernelStatus:

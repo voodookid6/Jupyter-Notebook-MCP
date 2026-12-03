@@ -12,6 +12,22 @@ from tests._support import NotebookTestCase, call_cell, write_notebook
 
 
 class NotebookStdioTests(NotebookTestCase):
+    async def test_execute_code_cli_flag_enables_tool(self) -> None:
+        transport = StdioTransport(
+            sys.executable, ["-m", "jupyter_notebook_mcp", "--allow-direct-execute"],
+            env={"JUPYTER_NOTEBOOK_MCP_ALLOW_DIRECT_EXECUTE": "0"}, keep_alive=False,
+        )
+        async with Client(transport) as client:
+            self.assertIn("execute_code", {tool.name for tool in await client.list_tools()})
+
+    async def test_execute_code_env_enables_tool(self) -> None:
+        transport = StdioTransport(
+            sys.executable, ["-m", "jupyter_notebook_mcp"],
+            env={"JUPYTER_NOTEBOOK_MCP_ALLOW_DIRECT_EXECUTE": "1"}, keep_alive=False,
+        )
+        async with Client(transport) as client:
+            self.assertIn("execute_code", {tool.name for tool in await client.list_tools()})
+
     async def test_stdio_resources_include_the_notebook_path(self) -> None:
         other = self.directory / "another notebook %.ipynb"
         write_notebook(other, source="print(2)")

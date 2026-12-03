@@ -413,7 +413,15 @@ def cell_output_page(
     if preview is None:
         if output_hash is not None:
             raise ValueError(stale_message)
-        return ReadCellOutput(index, cell_id, output_index, None, offset, None, text_mime_types)
+        return ReadCellOutput(
+            index=index,
+            cell_id=cell_id,
+            output_index=output_index,
+            output=None,
+            offset=offset,
+            next_offset=None,
+            text_mime_types=text_mime_types,
+        )
 
     output_type = preview["output_type"]
     if output_type == "error":
@@ -451,7 +459,16 @@ def cell_output_page(
             if not page:
                 raise ValueError("max_output_chars is too small to include any output text")
             next_offset = end
-    return ReadCellOutput(index, cell_id, output_index, preview, offset, next_offset, text_mime_types, current_hash)
+    return ReadCellOutput(
+        index=index,
+        cell_id=cell_id,
+        output_index=output_index,
+        output=preview,
+        offset=offset,
+        next_offset=next_offset,
+        text_mime_types=text_mime_types,
+        output_hash=current_hash,
+    )
 
 
 def _output_preview(output: dict[str, object], limit: int) -> dict[str, object] | None:

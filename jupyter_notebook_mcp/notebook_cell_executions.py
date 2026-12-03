@@ -9,7 +9,7 @@ from fastmcp.exceptions import ToolError
 from nbclient.exceptions import CellExecutionError
 from nbformat import NotebookNode
 
-from ._kernel_pool import ExecutionTimeout, KernelPool, KernelStatus
+from ._kernel_pool import KernelCellTimeout, KernelPool, KernelStatus
 from ._notebook_store import (
     CellReference,
     CellTarget,
@@ -24,7 +24,7 @@ from ._notebook_store import (
 _DEFAULT_TIMEOUT_SECONDS = 60
 
 
-class ExecutionTimeoutError(ToolError):
+class NotebookExecutionToolError(ToolError):
     def __init__(self, message: str, details: dict[str, object]) -> None:
         super().__init__(message)
         self.details = details
@@ -155,7 +155,7 @@ async def _execute_cells(
         raise ValueError("Cell timeout must be a positive number of seconds")
     async with open_notebook_for_execution(path, targets) as (notebook_path, notebook, selected):
         pool = _kernel_pool(ctx)
-        timed_out: tuple[int, NotebookNode, ExecutionTimeout] | None = None
+        timed_out: tuple[int, NotebookNode, KernelCellTimeout] | None = None
         async with pool.use_kernel(notebook_path, notebook) as (client, started):
             client.use_notebook(notebook)
             client.timeout = timeout
@@ -164,7 +164,7 @@ async def _execute_cells(
                 try:
                     executed = await client.async_execute_cell(cell, index)
                     failed = False
-                except ExecutionTimeout as error:
+                except KernelCellTimeout as error:
                     timed_out = (index, cell, error)
                     break
                 except CellExecutionError:
@@ -216,7 +216,7 @@ async def _execute_cells(
                 "kernel_reset": kernel_reset,
                 **asdict(cell_output_preview(cell)),
             }
-            raise ExecutionTimeoutError(f"{error}\n{recovery}", details) from error
+            raise NotebookExecutionToolError(f"{error}\n{recovery}", details) from error
 
 
 async def kernel_status(ctx: Context, path: str) -> KernelStatus:

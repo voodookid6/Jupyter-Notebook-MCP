@@ -44,7 +44,7 @@ _INTERRUPT_TIMEOUT_SECONDS = 5
 _TIMEOUT_REPLY = object()
 
 
-class ExecutionTimeout(CellTimeoutError):
+class KernelCellTimeout(CellTimeoutError):
     def __init__(self, message: str, *, interrupt_timed_out: bool) -> None:
         super().__init__(message)
         self.interrupt_timed_out = interrupt_timed_out
@@ -228,7 +228,7 @@ class _NotebookClient(NotebookClient):
             # NBClient sent the interrupt and waited for the original cell's IOPub idle message.
             timeout = self.timeout
             assert timeout is not None
-            raise ExecutionTimeout(f"Cell execution timed out after {timeout} s.", interrupt_timed_out=not self._cell_idle)
+            raise KernelCellTimeout(f"Cell execution timed out after {timeout} s.", interrupt_timed_out=not self._cell_idle)
         if self._cell_idle:
             return
 
@@ -243,8 +243,8 @@ class _NotebookClient(NotebookClient):
             await manager.interrupt_kernel()
             await self._wait_for_cell_idle(msg_id, cell, cell_index)
         except (Empty, TimeoutError) as error:
-            raise ExecutionTimeout(message, interrupt_timed_out=True) from error
-        raise ExecutionTimeout(message, interrupt_timed_out=False)
+            raise KernelCellTimeout(message, interrupt_timed_out=True) from error
+        raise KernelCellTimeout(message, interrupt_timed_out=False)
 
     async def _wait_for_cell_idle(self, msg_id: str, cell: NotebookNode, index: int) -> None:
         client = self.kc

@@ -11,7 +11,7 @@ from ._cell_search import search_cells
 from ._kernel_pool import kernel_lifespan
 from ._notebook_store import CELL_URI_TEMPLATE
 from .notebook_cell_executions import (
-    ExecutionTimeoutError,
+    NotebookExecutionToolError,
     execute_cell,
     execute_cells,
     interrupt_kernel,
@@ -81,7 +81,7 @@ class _ExecutionTimeoutMiddleware(Middleware):
     ) -> ToolResult:
         try:
             return await call_next(context)
-        except ExecutionTimeoutError as error:
+        except NotebookExecutionToolError as error:
             return ToolResult(content=str(error), structured_content=error.details, is_error=True)
 
 

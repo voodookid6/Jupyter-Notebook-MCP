@@ -73,6 +73,6 @@ async def call_tool_as(
 class NotebookTestCase(IsolatedAsyncioTestCase):
     def setUp(self) -> None:
         self.enterContext(patch.dict("os.environ", {"JUPYTER_NOTEBOOK_MCP_PYTHON_EXECUTABLE": sys.executable}))
-        self.directory = Path(self.enterContext(TemporaryDirectory()))
+        self.directory = Path(self.enterContext(TemporaryDirectory())).resolve()
         self.path = self.directory / "my notebook #.ipynb"
         write_notebook(self.path)

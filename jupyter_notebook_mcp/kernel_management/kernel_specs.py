@@ -87,12 +87,15 @@ def _python_path(value: str) -> Path:
 
 
 def with_notebook_venv_hint(path: Path, message: str, *, exclude_python: Path | None = None) -> str:
+    if exclude_python is not None:
+        with suppress(OSError, RuntimeError):
+            exclude_python = exclude_python.parent.resolve() / exclude_python.name
     for directory in path.parents[:_MAX_VENV_PARENT_DIRECTORIES + 1]:
         for name in (".venv", "venv"):
             environment = directory / name
-            with suppress(OSError):
+            with suppress(OSError, RuntimeError):
                 for python in chain(environment.glob("*/python"), environment.glob("*/python.exe")):
-                    if python != exclude_python and python.is_file():
+                    if python.is_file() and python.parent.resolve() / python.name != exclude_python:
                         return f'{message}\nTry calling set_kernel_spec with python_executable set to "{python}".'
         with suppress(OSError):
             if (directory / ".git").exists():

@@ -14,8 +14,8 @@ class NBClientAdapter(NotebookClient):
         previous_cells = notebook_cells(self.nb)
         current_cells = notebook_cells(notebook)
         positions = {cell_identifier(cell): index for index, cell in enumerate(current_cells)}
+        # NBClient can clear a cell's display references, but exposes no API to move them to a new index.
         display_maps: dict[str, dict[int, list[int]]] = self._display_id_map
-        # Display references use positional indices. Keep them attached to the same saved outputs.
         for display_id, cell_map in tuple(display_maps.items()):
             updated: dict[int, list[int]] = {}
             for old_index, output_indices in cell_map.items():

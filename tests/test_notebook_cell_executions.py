@@ -16,7 +16,11 @@ from nbclient import NotebookClient
 from nbformat import NotebookNode
 
 from jupyter_notebook_mcp._notebook_store import DEFAULT_MAX_OUTPUT_CHARS, CellVersion
-from jupyter_notebook_mcp.notebook_cell_executions import ExecutedCell, execute_code
+from jupyter_notebook_mcp.notebook_cell_executions import (
+    ExecutedCell,
+    ExecutedCode,
+    execute_code,
+)
 from jupyter_notebook_mcp.notebook_file_tools import EditedCell
 from jupyter_notebook_mcp.server import mcp
 from tests._support import (
@@ -73,17 +77,6 @@ class NotebookExecutionTests(NotebookTestCase):
             assert result.structured_content is not None
             self.assertIs(result.structured_content["fresh_kernel"], False)
             self.assertEqual(result.structured_content["outputs"][0]["text"], "42\n")
-
-            saved = self.path.read_bytes()
-            result = await client.call_tool("execute_code", {
-                **path_args, "code": "import time\nprint('partial', flush=True)\nwhile True:\n    time.sleep(0.05)",
-                "timeout": 2,
-            }, timeout=15, raise_on_error=False)
-            self.assertTrue(result.is_error)
-            assert result.structured_content is not None
-            self.assertEqual(result.structured_content["error"], "execution_timeout")
-            self.assertEqual(result.structured_content["outputs"][0]["text"], "partial\n")
-            self.assertEqual(self.path.read_bytes(), saved)
 
     async def test_execution_uses_the_client_python(self) -> None:
         environment = self.directory / "client environment"
@@ -419,6 +412,50 @@ class NotebookExecutionTests(NotebookTestCase):
             assert recovered.structured_content is not None
             self.assertIs(recovered.structured_content["fresh_kernel"], False)
             self.assertEqual(recovered.structured_content["outputs"][0]["text"], "3\n")
+
+    async def test_execute_code_timeout_keeps_an_idle_kernel_and_resets_a_busy_kernel(self) -> None:
+        tool = mcp.add_tool(execute_code)
+        self.addCleanup(mcp.local_provider.remove_tool, tool.name)
+        original = self.path.read_bytes()
+        path_arg = {"path": str(self.path)}
+        source = (
+            "sentinel = 42\n"
+            "print('partial', end='', flush=True)\n"
+            "try:\n"
+            "    while True:\n"
+            "        pass\n"
+            "except KeyboardInterrupt:\n"
+        )
+        async with Client(mcp) as client:
+            for kernel_reset, handler in (
+                (False, "    pass"),
+                (True, "    print('interrupt caught', end='', flush=True)\n    while True:\n        pass"),
+            ):
+                with self.subTest(kernel_reset=kernel_reset):
+                    result = await client.call_tool("execute_code", {
+                        **path_arg, "code": source + handler, "timeout": 1,
+                    }, timeout=15, raise_on_error=False)
+                    self.assertTrue(result.is_error)
+                    preview = result.structured_content
+                    assert preview is not None
+                    self.assertEqual(preview["error"], "execution_timeout")
+                    self.assertIs(preview["kernel_reset"], kernel_reset)
+                    texts = [output.get("text") for output in preview["outputs"]]
+                    self.assertIn("partial", texts)
+                    if kernel_reset:
+                        self.assertIn("interrupt caught", texts)
+
+                    status = await client.call_tool("kernel_status", path_arg)
+                    self.assertEqual(status.structured_content, {
+                        "alive": not kernel_reset, "busy": None if kernel_reset else False,
+                    })
+                    recovered = await call_tool_as(
+                        client, "execute_code", self.path, ExecutedCode, code="print('sentinel' in globals(), end='')",
+                    )
+                    self.assertIs(recovered.fresh_kernel, kernel_reset)
+                    self.assertFalse(recovered.failed)
+                    self.assertEqual(recovered.outputs[0]["text"], str(not kernel_reset))
+                    self.assertEqual(self.path.read_bytes(), original)
 
     async def test_timeout_reports_notebook_save_failure_with_the_partial_preview(self) -> None:
         write_notebook(self.path, source=(
@@ -1009,9 +1046,15 @@ class NotebookExecutionTests(NotebookTestCase):
             self.assertEqual(interrupted.structured_content, {"interrupted": False})
 
     async def test_interrupt_kernel_returns_false_when_cell_keeps_running(self) -> None:
+        await self._assert_interrupt_kernel_returns_false_when_execution_continues(direct=False)
+
+    async def test_interrupt_kernel_returns_false_when_direct_execution_keeps_running(self) -> None:
+        await self._assert_interrupt_kernel_returns_false_when_execution_continues(direct=True)
+
+    async def _assert_interrupt_kernel_returns_false_when_execution_continues(self, *, direct: bool) -> None:
         started = self.directory / "interrupt-handler-ready"
         finished = self.directory / "interrupt-handler-finish"
-        write_notebook(self.path, source=(
+        source = (
             "from pathlib import Path\n"
             "from time import sleep\n"
             "try:\n"
@@ -1021,29 +1064,40 @@ class NotebookExecutionTests(NotebookTestCase):
             "except KeyboardInterrupt:\n"
             f"    while not Path({str(finished)!r}).exists():\n"
             "        sleep(0.01)\n"
-            "    print('caught interrupt')"
-        ))
+            "    print('caught interrupt', end='')"
+        )
+        if direct:
+            tool = mcp.add_tool(execute_code)
+            self.addCleanup(mcp.local_provider.remove_tool, tool.name)
+        else:
+            write_notebook(self.path, source=source)
+
+        path_arg = {"path": str(self.path)}
         async with Client(mcp) as client:
-            cell = await call_cell(client, "read_cell", self.path, index=0)
+            if direct:
+                tool_name = "execute_code"
+                arguments = {**path_arg, "code": source, "timeout": 15}
+            else:
+                cell = await call_cell(client, "read_cell", self.path, index=0)
+                tool_name = "execute_cell"
+                arguments = {**path_arg, "cell_id": cell.cell_id, "content_hash": cell.content_hash, "timeout": 15}
             async with asyncio.TaskGroup() as tasks:
-                execution = tasks.create_task(call_tool_as(
-                    client, "execute_cell", self.path, ExecutedCell,
-                    cell_id=cell.cell_id, content_hash=cell.content_hash, timeout=15,
-                ))
+                execution = tasks.create_task(client.call_tool(tool_name, arguments))
                 async with asyncio.timeout(10):
                     while not started.is_file():
                         self.assertFalse(execution.done())
                         await asyncio.sleep(0.05)
 
                 try:
-                    interrupted = await client.call_tool("interrupt_kernel", {"path": str(self.path)})
+                    interrupted = await client.call_tool("interrupt_kernel", path_arg)
                     self.assertFalse(execution.done())
                 finally:
                     finished.touch()
                 self.assertEqual(interrupted.structured_content, {"interrupted": False})
                 result = await execution
-                self.assertFalse(result.failed)
-                self.assertEqual(result.outputs[0]["text"], "caught interrupt\n")
+                assert result.structured_content is not None
+                self.assertFalse(result.structured_content["failed"])
+                self.assertEqual(result.structured_content["outputs"][0]["text"], "caught interrupt")
 
     async def test_interrupt_kernel_interrupts_running_kernel(self) -> None:
         async with Client(mcp) as client:
@@ -1170,3 +1224,43 @@ class NotebookExecutionTests(NotebookTestCase):
                 ),
                 f"Kernel state was not preserved: {outputs!r}",
             )
+
+    async def test_interrupt_kernel_interrupts_direct_execution(self) -> None:
+        tool = mcp.add_tool(execute_code)
+        self.addCleanup(mcp.local_provider.remove_tool, tool.name)
+        original = self.path.read_bytes()
+        path_arg = {"path": str(self.path)}
+        started = self.directory / "interrupt-code-started"
+        source = (
+            "from pathlib import Path\n"
+            "sentinel = 12345\n"
+            f"Path({str(started)!r}).touch()\n"
+            "while True:\n"
+            "    pass"
+        )
+        async with Client(mcp) as client:
+            async with asyncio.TaskGroup() as tasks:
+                execution = tasks.create_task(call_tool_as(
+                    client, "execute_code", self.path, ExecutedCode, code=source, timeout=30,
+                ))
+                async with asyncio.timeout(10):
+                    while not started.is_file():
+                        if execution.done():
+                            await execution
+                            self.fail("Direct execution completed before writing the start marker")
+                        await asyncio.sleep(0.05)
+
+                status = await client.call_tool("kernel_status", path_arg, timeout=5)
+                self.assertEqual(status.structured_content, {"alive": True, "busy": True})
+                interruption = await client.call_tool("interrupt_kernel", path_arg, timeout=10)
+                self.assertEqual(interruption.structured_content, {"interrupted": True})
+                interrupted = await asyncio.wait_for(execution, timeout=10)
+
+            self.assertTrue(interrupted.failed)
+            self.assertIn("KeyboardInterrupt", [output.get("ename") for output in interrupted.outputs])
+
+            followup = await call_tool_as(client, "execute_code", self.path, ExecutedCode, code="print(sentinel, end='')")
+            self.assertFalse(followup.fresh_kernel)
+            self.assertFalse(followup.failed)
+            self.assertEqual(followup.outputs[0]["text"], "12345")
+            self.assertEqual(self.path.read_bytes(), original)

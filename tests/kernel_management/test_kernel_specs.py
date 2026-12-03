@@ -325,6 +325,16 @@ class KernelSpecTests(NotebookTestCase):
                             f'Python at "{python}" could not load ipykernel. '
                             "Run that interpreter with `-m pip install ipykernel` or choose another kernel.",
                         )
+
+                other_environment = self.directory / "other-python"
+                await asyncio.to_thread(EnvBuilder(with_pip=False).create, other_environment)
+                rejected = await client.call_tool("set_kernel_spec", {
+                    **path_arg, "python_executable": str(other_environment / python.relative_to(environment)),
+                }, raise_on_error=False)
+                self.assertTrue(rejected.is_error)
+                [error] = rejected.content
+                assert isinstance(error, TextContent)
+                self.assertIn(f'python_executable set to "{python}"', error.text)
                 self.assertEqual(self.path.read_bytes(), original)
                 self.assertEqual(
                     (await client.call_tool("kernel_status", path_arg)).structured_content,

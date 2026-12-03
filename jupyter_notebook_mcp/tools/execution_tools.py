@@ -102,7 +102,9 @@ async def set_kernel_spec(
         try:
             selection = await pool.set_kernel_spec(notebook_path, python_executable, kernelspec)
         except KernelLookupError as error:
-            raise ToolError(with_notebook_venv_hint(notebook_path, str(error))) from error
+            raise ToolError(with_notebook_venv_hint(
+                notebook_path, str(error), exclude_python=error.exclude_python,
+            )) from error
         except ValueError as error:
             raise ToolError(str(error)) from error
     if isinstance(selection, Path):

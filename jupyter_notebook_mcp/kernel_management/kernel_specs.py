@@ -62,7 +62,9 @@ class KernelInfo:
 
 
 class KernelLookupError(ValueError):
-    pass
+    def __init__(self, message: str, *, exclude_python: Path | None = None) -> None:
+        super().__init__(message)
+        self.exclude_python = exclude_python
 
 
 class _KernelSpecManager(KernelSpecManager):
@@ -84,13 +86,13 @@ def _python_path(value: str) -> Path:
     return path
 
 
-def with_notebook_venv_hint(path: Path, message: str) -> str:
+def with_notebook_venv_hint(path: Path, message: str, *, exclude_python: Path | None = None) -> str:
     for directory in path.parents[:_MAX_VENV_PARENT_DIRECTORIES + 1]:
         for name in (".venv", "venv"):
             environment = directory / name
             with suppress(OSError):
                 for python in chain(environment.glob("*/python"), environment.glob("*/python.exe")):
-                    if python.is_file():
+                    if python != exclude_python and python.is_file():
                         return f'{message}\nTry calling set_kernel_spec with python_executable set to "{python}".'
         with suppress(OSError):
             if (directory / ".git").exists():
@@ -120,9 +122,10 @@ async def _check_python_kernel(
         await stderr.close()
 
     if result.returncode == _IPYKERNEL_MISSING:
-        raise ValueError(
+        raise KernelLookupError(
             f'Python at "{python}" could not load ipykernel. '
-            "Run that interpreter with `-m pip install ipykernel` or choose another kernel."
+            "Run that interpreter with `-m pip install ipykernel` or choose another kernel.",
+            exclude_python=cwd / python,
         )
     if result.returncode:
         message = f'Python kernel validation failed for "{python}" (exit code {result.returncode})'

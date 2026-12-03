@@ -276,18 +276,22 @@ async def _execution_timeout(
     return NotebookExecutionToolError(f"{error}\n{recovery}", details)
 
 
-async def kernel_status(ctx: Context, path: str) -> KernelStatus:
-    """Check the notebook's kernel liveness and execution status without starting it."""
+async def _kernel_notebook_path(path: str) -> Path:
     notebook_path = await run_sync(Path(path).resolve)
     validate_notebook_path(notebook_path)
+    return notebook_path
+
+
+async def kernel_status(ctx: Context, path: str) -> KernelStatus:
+    """Check the notebook's kernel liveness and execution status without starting it."""
+    notebook_path = await _kernel_notebook_path(path)
     pool = _kernel_pool(ctx)
     return await pool.status(notebook_path)
 
 
 async def stop_kernel(ctx: Context, path: str) -> StoppedKernel:
     """Wait for ongoing execution to finish, then stop the kernel and discard its state."""
-    notebook_path = await run_sync(Path(path).resolve)
-    validate_notebook_path(notebook_path)
+    notebook_path = await _kernel_notebook_path(path)
     pool = _kernel_pool(ctx)
     async with notebook_lock(notebook_path):
         return StoppedKernel(await pool.stop(notebook_path))
@@ -298,7 +302,6 @@ async def interrupt_kernel(ctx: Context, path: str) -> InterruptedKernel:
     KeyboardInterrupt and for the kernel to reach idle. If the cell finishes
     without confirming an interrupt, return interrupted=false with a hint.
     """
-    notebook_path = await run_sync(Path(path).resolve)
-    validate_notebook_path(notebook_path)
+    notebook_path = await _kernel_notebook_path(path)
     pool = _kernel_pool(ctx)
     return await pool.interrupt(notebook_path)

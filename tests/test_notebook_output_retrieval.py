@@ -2,6 +2,7 @@ import json
 
 from fastmcp import Client
 
+from jupyter_notebook_mcp._notebook_store import DEFAULT_MAX_OUTPUT_CHARS
 from jupyter_notebook_mcp.server import mcp
 from tests._support import NotebookTestCase, call_cell, output_previews, write_notebook
 
@@ -94,42 +95,77 @@ class NotebookOutputRetrievalTests(NotebookTestCase):
         }]
         self.path.write_text(json.dumps(notebook), encoding="utf-8")
 
+    async def test_read_cell_output_pages_saved_text_with_the_normal_budget(self) -> None:
+        text = 'é"\\\n' * DEFAULT_MAX_OUTPUT_CHARS
+        error = {
+            "output_type": "error", "ename": "ValueError", "evalue": "bad value",
+            "traceback": ["first frame", "last frame"],
+        }
+        write_notebook(self.path, output=text)
+        notebook = json.loads(self.path.read_bytes())
+        notebook["cells"][0]["outputs"].append(error)
+        self.path.write_text(json.dumps(notebook), encoding="utf-8")
+        before = self.path.read_bytes()
+        async with Client(mcp) as client:
+            await self.assert_output_pages_reconstruct(client, text)
+
+            error_page = await client.call_tool("read_cell_output", {
+                "path": str(self.path), "cell_id": "existing", "output_index": 1, "offset": 22, "length": 5,
+            })
+            assert error_page.structured_content is not None
+            self.assertEqual(error_page.structured_content["output"], {"output_type": "error", "text": "first"})
+            self.assertEqual(error_page.structured_content["next_offset"], 27)
+            args = {"path": str(self.path), "index": 0, "output_index": 0}
+            for invalid in ({"offset": -1}, {"length": 0}, {"max_output_chars": 2}, {"output_index": 2}):
+                with self.subTest(invalid=invalid):
+                    result = await client.call_tool("read_cell_output", {**args, **invalid}, raise_on_error=False)
+                    self.assertTrue(result.is_error)
+
+        self.assertEqual(self.path.read_bytes(), before)
+
     async def test_output_pages_reconstruct_escaped_characters(self) -> None:
-        await self.assert_output_pages_reconstruct('quote " backslash \\ tab \t line \n control \x01\n' * 5)
+        text = 'quote " backslash \\ tab \t line \n control \x01\n' * 5
+        write_notebook(self.path, output=text)
+        async with Client(mcp) as client:
+            await self.assert_output_pages_reconstruct(client, text, max_output_chars=90)
 
     async def test_output_pages_reconstruct_unicode_characters(self) -> None:
-        await self.assert_output_pages_reconstruct("שלום 日本語 😀 e\u0301 👩\u200d💻\n" * 10)
-
-    async def assert_output_pages_reconstruct(self, text: str) -> None:
+        text = "שלום 日本語 😀 e\u0301 👩\u200d💻\n" * 10
         write_notebook(self.path, output=text)
-        budget = 90
-        args = {"path": str(self.path), "index": 0, "output_index": 0, "max_output_chars": budget}
+        async with Client(mcp) as client:
+            await self.assert_output_pages_reconstruct(client, text, max_output_chars=90)
+
+    async def assert_output_pages_reconstruct(
+        self, client: Client, text: str, *, max_output_chars: int | None = None,
+    ) -> None:
+        args = {"path": str(self.path), "index": 0, "output_index": 0}
+        if max_output_chars is not None:
+            args["max_output_chars"] = max_output_chars
+        budget = DEFAULT_MAX_OUTPUT_CHARS if max_output_chars is None else max_output_chars
         chunks = []
         offset = 0
         output_hash = None
-        async with Client(mcp) as client:
-            for _ in range(len(text)):
-                result = await client.call_tool("read_cell_output", {**args, "offset": offset, "output_hash": output_hash})
-                assert result.structured_content is not None
-                page = result.structured_content
-                if output_hash is None:
-                    output_hash = page["output_hash"]
-                    self.assertIsInstance(output_hash, str)
-                self.assertEqual(page["output_hash"], output_hash)
-                self.assertEqual(page["offset"], offset)
-                chunk = page["output"]["text"]
-                self.assertTrue(chunk)
-                self.assertLessEqual(serialized_size(page["output"]), budget)
-                chunks.append(chunk)
-                offset += len(chunk)
-                self.assertEqual(page["next_offset"], offset if offset < len(text) else None)
-                if page["next_offset"] is None:
-                    break
-            else:
-                self.fail("Output pagination never returned a final page")
-
-        self.assertGreater(len(chunks), 1)
-        self.assertEqual("".join(chunks), text)
+        for _ in range(len(text)):
+            result = await client.call_tool("read_cell_output", {**args, "offset": offset, "output_hash": output_hash})
+            assert result.structured_content is not None
+            page = result.structured_content
+            self.assertEqual((page["index"], page["cell_id"], page["output_index"]), (0, "existing", 0))
+            self.assertEqual(page["offset"], offset)
+            if output_hash is None:
+                output_hash = page["output_hash"]
+                self.assertIsInstance(output_hash, str)
+            self.assertEqual(page["output_hash"], output_hash)
+            chunk = page["output"]["text"]
+            self.assertTrue(chunk)
+            self.assertLessEqual(serialized_size(page["output"]), budget)
+            chunks.append(chunk)
+            offset += len(chunk)
+            self.assertEqual(page["next_offset"], offset if offset < len(text) else None)
+            if page["next_offset"] is None:
+                self.assertGreater(len(chunks), 1)
+                self.assertEqual("".join(chunks), text)
+                return
+        self.fail("Output pagination never returned a final page")
 
     async def test_search_match_in_json_only_output_can_be_retrieved(self) -> None:
         mime_type = "application/json"

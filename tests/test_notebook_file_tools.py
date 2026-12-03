@@ -394,58 +394,6 @@ class NotebookFileToolTests(NotebookTestCase):
         self.assertEqual(default.content_hash, with_outputs.content_hash)
         self.assertEqual(self.path.read_bytes(), before)
 
-    async def test_read_cell_output_pages_saved_text_with_the_normal_budget(self) -> None:
-        text = 'é"\\\n' * DEFAULT_MAX_OUTPUT_CHARS
-        error = {
-            "output_type": "error", "ename": "ValueError", "evalue": "bad value",
-            "traceback": ["first frame", "last frame"],
-        }
-        write_notebook(self.path, output=text)
-        notebook = json.loads(self.path.read_bytes())
-        notebook["cells"][0]["outputs"].append(error)
-        self.path.write_text(json.dumps(notebook), encoding="utf-8")
-        before = self.path.read_bytes()
-        async with Client(mcp) as client:
-            args = {"path": str(self.path), "index": 0, "output_index": 0}
-            offset = 0
-            output_hash = None
-            pages = []
-            for _ in range(20):
-                result = await client.call_tool("read_cell_output", {**args, "offset": offset, "output_hash": output_hash})
-                assert result.structured_content is not None
-                page = result.structured_content
-                self.assertEqual((page["index"], page["cell_id"], page["output_index"]), (0, "existing", 0))
-                self.assertEqual(page["offset"], offset)
-                if output_hash is None:
-                    output_hash = page["output_hash"]
-                    self.assertIsInstance(output_hash, str)
-                self.assertEqual(page["output_hash"], output_hash)
-                self.assertLessEqual(
-                    len(json.dumps(page["output"], separators=(",", ":"), ensure_ascii=False)),
-                    DEFAULT_MAX_OUTPUT_CHARS,
-                )
-                chunk = page["output"]["text"]
-                self.assertTrue(chunk)
-                pages.append(chunk)
-                if page["next_offset"] is None:
-                    break
-                offset += len(chunk)
-                self.assertEqual(page["next_offset"], offset)
-            self.assertEqual("".join(pages), text)
-
-            error_page = await client.call_tool("read_cell_output", {
-                "path": str(self.path), "cell_id": "existing", "output_index": 1, "offset": 22, "length": 5,
-            })
-            assert error_page.structured_content is not None
-            self.assertEqual(error_page.structured_content["output"], {"output_type": "error", "text": "first"})
-            self.assertEqual(error_page.structured_content["next_offset"], 27)
-            for invalid in ({"offset": -1}, {"length": 0}, {"max_output_chars": 2}, {"output_index": 2}):
-                with self.subTest(invalid=invalid):
-                    result = await client.call_tool("read_cell_output", {**args, **invalid}, raise_on_error=False)
-                    self.assertTrue(result.is_error)
-
-        self.assertEqual(self.path.read_bytes(), before)
-
     async def test_output_readers_report_available_saved_indices(self) -> None:
         args = {"path": str(self.path), "cell_id": "existing", "output_index": 1}
         async with media_client() as client:

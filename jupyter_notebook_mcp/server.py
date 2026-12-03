@@ -49,7 +49,8 @@ when editing, moving, removing, clearing outputs, or executing a cell. If the
 hash is stale, reread the cell before retrying. edit_cell replaces the full source.
 
 Use set_kernel_spec once per notebook path to choose a Python executable or
-registered kernelspec if needed. An explicit Python executable must pass an
+Jupyter kernelspec if needed. Supply only its name for a registered kernel, or
+include argv to launch a kernel for any language directly. An explicit Python executable must pass an
 ipykernel import check. Use execute_cell for one code cell or execute_cells to
 run each selected cell once in first-occurrence order. A kernel starts on
 demand and is reused for that notebook, so variables and imports persist while

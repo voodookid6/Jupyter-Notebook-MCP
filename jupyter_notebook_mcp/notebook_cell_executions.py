@@ -9,7 +9,13 @@ from fastmcp.exceptions import ToolError
 from nbclient.exceptions import CellExecutionError
 from nbformat import NotebookNode
 
-from ._kernel_pool import KernelCellTimeout, KernelPool, KernelStatus
+from ._kernel_pool import (
+    KernelCellTimeout,
+    KernelInfo,
+    KernelPool,
+    KernelSpecInput,
+    KernelStatus,
+)
 from ._notebook_store import (
     CellOutputPreview,
     CellReference,
@@ -66,7 +72,7 @@ class ExecutedCode(CellOutputPreview):
 @dataclass(frozen=True)
 class KernelSelection:
     python_executable: str | None
-    kernel_name: str | None
+    kernelspec: KernelInfo | None
 
 
 @dataclass(frozen=True)
@@ -86,18 +92,20 @@ def _kernel_pool(ctx: Context) -> KernelPool:
 
 
 async def set_kernel_spec(
-    ctx: Context, path: str, *, python_executable: str | None = None, kernel_name: str | None = None,
+    ctx: Context, path: str, *, python_executable: str | None = None, kernelspec: KernelSpecInput | None = None,
 ) -> KernelSelection:
     """Select the kernel for future executions. Provide exactly one option. Stop a live kernel before changing its selection.
 
     Args:
         python_executable: Absolute path to a Python interpreter on the server. The server checks that it can import ipykernel_launcher and the ipykernel runtime.
-        kernel_name: Name of a Jupyter kernelspec registered on the server. The server checks ipykernel imports for local kernels that launch ipykernel_launcher directly.
+        kernelspec: Jupyter kernelspec for any language. Use only name to select a registered kernel.
+            For an inline spec, provide name and argv with the kernel's launch command and arguments.
+            Jupyter expands placeholders such as {connection_file} and {resource_dir}.
     """
     pool = _kernel_pool(ctx)
     async with open_notebook(path) as (notebook_path, _):
         try:
-            selection = await pool.set_kernel_spec(notebook_path, python_executable, kernel_name)
+            selection = await pool.set_kernel_spec(notebook_path, python_executable, kernelspec)
         except ValueError as error:
             raise ToolError(str(error)) from error
     if isinstance(selection, Path):

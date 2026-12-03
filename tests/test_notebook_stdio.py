@@ -105,9 +105,15 @@ class NotebookStdioTests(NotebookTestCase):
             tools_by_name = {tool.name: tool for tool in tools}
             for name in ("execute_cell", "execute_cells"):
                 self.assertNotIn("python_executable", tools_by_name[name].input_schema["properties"])
-                self.assertNotIn("kernel_name", tools_by_name[name].input_schema["properties"])
+                self.assertNotIn("kernelspec", tools_by_name[name].input_schema["properties"])
             selection_fields = tools_by_name["set_kernel_spec"].input_schema["properties"]
             self.assertIn("ipykernel_launcher", selection_fields["python_executable"]["description"])
+            [kernelspec_schema] = [
+                schema for schema in selection_fields["kernelspec"]["anyOf"] if schema["type"] == "object"
+            ]
+            self.assertEqual(kernelspec_schema["required"], ["name"])
+            self.assertIn({"type": "array", "items": {"type": "string"}},
+                          kernelspec_schema["properties"]["argv"]["anyOf"])
             overview_schema = tools_by_name["notebook_overview"].output_schema
             assert overview_schema is not None
             headings_description = overview_schema["properties"]["headings"]["description"]

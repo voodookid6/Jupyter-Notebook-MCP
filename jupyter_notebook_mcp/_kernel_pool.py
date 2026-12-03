@@ -1,8 +1,10 @@
 import asyncio
 import logging
+import re
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
-from dataclasses import dataclass, field
+from copy import deepcopy
+from dataclasses import asdict, dataclass, field
 from math import isfinite
 from os import close, getenv
 from pathlib import Path
@@ -15,13 +17,15 @@ from anyio import fail_after, run_process
 from fastmcp.exceptions import ToolError
 from fastmcp.server.lifespan import lifespan
 from jupyter_client.asynchronous.client import AsyncKernelClient
-from jupyter_client.kernelspec import KernelSpec, KernelSpecManager, NoSuchKernel
+from jupyter_client.kernelspec import KernelSpec as JupyterKernelSpec
+from jupyter_client.kernelspec import KernelSpecManager, NoSuchKernel
 from jupyter_client.manager import AsyncKernelManager
 from jupyter_client.provisioning.factory import KernelProvisionerFactory
 from jupyter_client.provisioning.local_provisioner import LocalProvisioner
 from nbclient import NotebookClient
 from nbclient.exceptions import CellExecutionComplete, CellTimeoutError, DeadKernelError
 from nbformat import NotebookNode
+from traitlets import TraitError
 
 from ._async_utils import wait_for_task
 from ._kernel_stderr import KernelStderr
@@ -31,13 +35,20 @@ _logger = logging.getLogger(__name__)
 _PYTHON_SETTING = "JUPYTER_NOTEBOOK_MCP_PYTHON_EXECUTABLE"
 _MAX_KERNELS_SETTING = "JUPYTER_NOTEBOOK_MCP_MAX_KERNELS"
 _PYTHON_CHECK_TIMEOUT_SECONDS = 10
+_PYTHON_LAUNCHER = re.compile(r"(?:pythonw?|pypy)(?:[0-9]+(?:\.[0-9]+)?)?(?:\.exe)?", re.IGNORECASE)
+_IPYKERNEL_MISSING = 3
 # Like ipykernel_launcher, keep the notebook directory off the default import path during startup.
-_PYTHON_CHECK = """\
+_PYTHON_CHECK = f"""\
 import sys
 if sys.path and sys.path[0] == "":
     sys.path.pop(0)
-import ipykernel_launcher
-from ipykernel import kernelapp
+try:
+    import ipykernel_launcher
+    from ipykernel import kernelapp
+except ModuleNotFoundError as error:
+    if error.name in ("ipykernel", "ipykernel_launcher"):
+        sys.exit({_IPYKERNEL_MISSING})
+    raise
 """
 _MAX_KERNEL_START_RETRIES = 2
 _IDLE_SHUTDOWN_RETRY_SECONDS = 1.0
@@ -47,22 +58,38 @@ _TIMEOUT_REPLY = object()
 _UNSAVED_CODE_INDEX = -1
 
 
+@dataclass(frozen=True)
+class KernelSpecInput:
+    name: str
+    argv: list[str] | None = None
+    display_name: str | None = None
+    language: str | None = None
+    interrupt_mode: str | None = None
+    env: dict[str, str] = field(default_factory=dict)
+    metadata: dict[str, object] = field(default_factory=dict)
+    kernel_protocol_version: str = ""
+    resource_dir: str = ""
+
+
+@dataclass(frozen=True)
+class KernelInfo:
+    name: str
+    display_name: str
+    language: str
+
+
 class KernelCellTimeout(CellTimeoutError):
     def __init__(self, message: str, *, interrupt_timed_out: bool) -> None:
         super().__init__(message)
         self.interrupt_timed_out = interrupt_timed_out
 
 
-class _PythonKernelSpecManager(KernelSpecManager):
-    def __init__(self, python_executable: Path) -> None:
+class _KernelSpecManager(KernelSpecManager):
+    def __init__(self, spec: JupyterKernelSpec) -> None:
         super().__init__()
-        self._spec = KernelSpec(
-            argv=[str(python_executable), "-m", "ipykernel_launcher", "-f", "{connection_file}"],
-            display_name="Python",
-            language="python",
-        )
+        self._spec = spec
 
-    def get_kernel_spec(self, kernel_name: str) -> KernelSpec:
+    def get_kernel_spec(self, kernel_name: str) -> JupyterKernelSpec:
         return self._spec
 
 
@@ -95,15 +122,16 @@ async def _check_python_kernel(
         close(writer)
         await stderr.close()
 
-    if result.returncode:
-        _logger.debug(
-            "ipykernel import check for %s exited with code %d. Stderr:\n%s",
-            python, result.returncode, stderr.diagnostic(),
-        )
+    if result.returncode == _IPYKERNEL_MISSING:
         raise ValueError(
             f'Python at "{python}" could not load ipykernel. '
             "Run that interpreter with `-m pip install ipykernel` or choose another kernel."
         )
+    if result.returncode:
+        message = f'Python kernel validation failed for "{python}" (exit code {result.returncode})'
+        if diagnostic := stderr.diagnostic():
+            message += f":\n{diagnostic}"
+        raise ValueError(message)
 
 
 def _registered_manager(kernel_name: str) -> AsyncKernelManager:
@@ -117,16 +145,21 @@ def _registered_manager(kernel_name: str) -> AsyncKernelManager:
     return manager
 
 
-async def _check_registered_kernel(manager: AsyncKernelManager, cwd: Path) -> None:
+async def _check_kernelspec(manager: AsyncKernelManager, cwd: Path) -> None:
     spec = manager.kernel_spec
     assert spec is not None
-    default_provisioner = KernelProvisionerFactory.instance().default_provisioner_name
-    provisioner = spec.metadata.get("kernel_provisioner", {}).get("provisioner_name", default_provisioner)
-    if provisioner != "local-provisioner":
+    factory = KernelProvisionerFactory.instance()
+    provisioner = spec.metadata.get("kernel_provisioner", {})
+    if not isinstance(provisioner, dict) or not isinstance(provisioner.get("config", {}), dict):
+        raise ValueError("kernelspec.metadata.kernel_provisioner must be an object with an optional config object")
+    provisioner_name = provisioner.get("provisioner_name", factory.default_provisioner_name)
+    if not factory.is_provisioner_available(spec):
+        raise ValueError(f"Kernel provisioner is unavailable: {provisioner_name!r}")
+    if provisioner_name != "local-provisioner":
         return
 
     python, *args = manager.format_kernel_cmd()
-    if "-m" not in args:
+    if not _PYTHON_LAUNCHER.fullmatch(Path(python).name) or "-m" not in args:
         return
     module_index = args.index("-m")
     options = args[:module_index]
@@ -140,11 +173,31 @@ async def _check_registered_kernel(manager: AsyncKernelManager, cwd: Path) -> No
     await _check_python_kernel(python, cwd, options=options, env=launch["env"])
 
 
-def _make_manager(notebook: NotebookNode, selection: Path | str | None) -> AsyncKernelManager:
+def _selected_manager(selection: Path | KernelSpecInput) -> AsyncKernelManager:
     if isinstance(selection, Path):
-        return AsyncKernelManager(kernel_name="python3", kernel_spec_manager=_PythonKernelSpecManager(selection))
+        spec = JupyterKernelSpec(
+            name="python3",
+            argv=[str(selection), "-m", "ipykernel_launcher", "-f", "{connection_file}"],
+            display_name="Python",
+            language="python",
+        )
+    elif selection.argv is None:
+        return _registered_manager(selection.name)
+    else:
+        if not selection.argv or not selection.argv[0].strip():
+            raise ValueError("kernelspec.argv must contain a launch command")
+        # Jupyter supplies defaults for omitted fields and can mutate provisioner metadata.
+        fields = {key: value for key, value in asdict(selection).items() if value is not None}
+        try:
+            spec = JupyterKernelSpec(**fields)
+        except TraitError as error:
+            raise ValueError(str(error)) from error
+    return AsyncKernelManager(kernel_name=spec.name, kernel_spec_manager=_KernelSpecManager(spec))
+
+
+def _make_manager(notebook: NotebookNode, selection: Path | KernelSpecInput | None) -> AsyncKernelManager:
     if selection is not None:
-        return _registered_manager(selection)
+        return _selected_manager(selection)
 
     metadata: dict[str, object] = notebook["metadata"]
     kernelspec = metadata.get("kernelspec")
@@ -365,32 +418,39 @@ class KernelPool:
         if self._max_kernels <= 0:
             raise ValueError(f"{_MAX_KERNELS_SETTING} must be a positive integer")
         self._kernels: dict[Path, _Kernel] = {}
-        self._selections: dict[Path, Path | str] = {}
+        self._selections: dict[Path, Path | KernelSpecInput] = {}
         self._idle_tasks = idle_tasks
 
     async def set_kernel_spec(
-        self, path: Path, python_executable: str | None, kernel_name: str | None,
-    ) -> Path | str:
+        self, path: Path, python_executable: str | None, kernelspec: KernelSpecInput | None,
+    ) -> Path | KernelInfo:
         """Record a selection while the caller holds the notebook lock."""
-        if (python_executable is None) == (kernel_name is None):
-            raise ValueError("Provide exactly one of python_executable or kernel_name")
-        manager = None
-        if kernel_name is not None:
-            if not kernel_name or kernel_name != kernel_name.strip():
-                raise ValueError("kernel_name must be a registered Jupyter kernel name")
-            manager = _registered_manager(kernel_name)
-            selection: Path | str = kernel_name
-        else:
+        if (python_executable is None) == (kernelspec is None):
+            raise ValueError("Provide exactly one of python_executable or kernelspec")
+        selection: Path | KernelSpecInput
+        if kernelspec is None:
             assert python_executable is not None
             selection = _python_path(python_executable)
+        else:
+            if not kernelspec.name or kernelspec.name != kernelspec.name.strip():
+                raise ValueError("kernelspec.name must be a nonempty kernel name")
+            if kernelspec.argv is None and kernelspec != KernelSpecInput(name=kernelspec.name):
+                raise ValueError("Provide kernelspec.argv when supplying fields other than name")
+            selection = deepcopy(kernelspec)
+
         if self._selections.get(path) != selection and (await self.status(path)).alive:
             raise ValueError("Use stop_kernel before changing the selection for a live kernel")
-        if manager is None:
+        if isinstance(selection, Path):
             await _check_python_kernel(selection, path.parent)
+            result = selection
         else:
-            await _check_registered_kernel(manager, path.parent)
+            manager = _selected_manager(selection)
+            await _check_kernelspec(manager, path.parent)
+            spec = manager.kernel_spec
+            assert spec is not None
+            result = KernelInfo(selection.name, spec.display_name or selection.name, spec.language)
         self._selections[path] = selection
-        return selection
+        return result
 
     async def _get_or_start(self, path: Path, notebook: NotebookNode) -> tuple[_Kernel, bool]:
         kernel = self._kernels.get(path)

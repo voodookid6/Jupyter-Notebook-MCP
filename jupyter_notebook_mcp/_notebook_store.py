@@ -12,7 +12,7 @@ from pathlib import Path
 from shutil import copymode
 from tempfile import NamedTemporaryFile
 from time import sleep
-from typing import Any, Literal, Protocol, cast
+from typing import Literal, Protocol
 from urllib.parse import quote
 from uuid import NAMESPACE_URL, uuid5
 from weakref import WeakValueDictionary
@@ -48,7 +48,7 @@ class NotebookFormat(Protocol):
 
 
 # nbformat exposes these functions with partially typed signatures.
-notebook_format = cast(NotebookFormat, nbformat)
+notebook_format: NotebookFormat = nbformat
 _logger = logging.getLogger(__name__)
 _notebook_locks: WeakValueDictionary[Path, Lock] = WeakValueDictionary()
 CellType = Literal["code", "markdown", "raw"]
@@ -71,7 +71,7 @@ class CellVersion(CellReference):
 @dataclass(frozen=True)
 class ReadCellResult(CellVersion):
     cell_type: CellType
-    cell: dict[str, Any] = field(metadata={"description": "Cell data with full source and any requested output previews."})
+    cell: dict[str, object] = field(metadata={"description": "Cell data with full source and any requested output previews."})
     uri: str = field(metadata={"description": "MCP resource URI for this cell."})
     outputs_truncated: bool = field(
         default=False, metadata={"description": "True if the preview budget clipped or omitted an output."},
@@ -88,7 +88,7 @@ class ReadCellResult(CellVersion):
 @dataclass(frozen=True)
 class ReadCellOutput(CellReference):
     output_index: int = field(metadata={"description": "Original zero-based position in the saved outputs."})
-    output: dict[str, Any] | None = field(
+    output: dict[str, object] | None = field(
         metadata={"description": "Text, error text, or image descriptors. Null if no preview is available."},
     )
     offset: int = field(metadata={"description": "Requested zero-based text character offset before JSON escaping."})
@@ -103,7 +103,7 @@ class ReadCellOutput(CellReference):
 
 @dataclass(frozen=True)
 class CellOutputPreview:
-    outputs: list[dict[str, Any]]
+    outputs: list[dict[str, object]]
     output_indices: list[int]
     output_count: int
     outputs_truncated: bool = False
@@ -136,12 +136,14 @@ def _load_notebook(path: Path) -> tuple[NotebookNode, int]:
         original_mtime_ns = fstat(stream.fileno()).st_mtime_ns
         contents = stream.read()
     notebook = notebook_format.reads(contents, notebook_format.NO_CONVERT)
-    legacy = cast(int, notebook["nbformat"]) < 4
+    major_version: int = notebook["nbformat"]
+    legacy = major_version < 4
     notebook = notebook_format.convert(notebook, 4)
-    for index, cell in enumerate(cast(list[NotebookNode], notebook["cells"])):
+    for index, cell in enumerate(notebook_cells(notebook)):
         if legacy or "id" not in cell:
             cell["id"] = uuid5(NAMESPACE_URL, f"{path.as_uri()}#{index}").hex
-    notebook["nbformat_minor"] = max(cast(int, notebook["nbformat_minor"]), 5)
+    minor_version: int = notebook["nbformat_minor"]
+    notebook["nbformat_minor"] = max(minor_version, 5)
     return notebook, original_mtime_ns
 
 
@@ -213,7 +215,7 @@ async def open_notebook_for_execution(
 ) -> AsyncGenerator[tuple[Path, NotebookNode, dict[int, NotebookNode]], None]:
     """Validate an execution batch and save its results when execution ends."""
     async with _locked_notebook(path) as (notebook_path, notebook, original_mtime_ns):
-        selected = checked_cells(cast(list[NotebookNode], notebook["cells"]), targets, allow_duplicates=True)
+        selected = checked_cells(notebook_cells(notebook), targets, allow_duplicates=True)
         if any(cell["cell_type"] != "code" for cell in selected.values()):
             raise ValueError("Only code cells can be executed")
 
@@ -237,7 +239,23 @@ async def open_cells(
     path: str, *, write: bool = False
 ) -> AsyncGenerator[tuple[Path, list[NotebookNode]], None]:
     async with open_notebook(path, write=write) as (notebook_path, notebook):
-        yield notebook_path, cast(list[NotebookNode], notebook["cells"])
+        yield notebook_path, notebook_cells(notebook)
+
+
+def notebook_cells(notebook: NotebookNode) -> list[NotebookNode]:
+    return notebook["cells"]
+
+
+def cell_identifier(cell: NotebookNode) -> str:
+    return cell["id"]
+
+
+def cell_source(cell: NotebookNode) -> str:
+    return cell["source"]
+
+
+def cell_outputs(cell: NotebookNode) -> list[NotebookNode]:
+    return cell.get("outputs", [])
 
 
 def cell_index(
@@ -256,7 +274,7 @@ def cell_index(
 
 
 def _content_hash(cell: NotebookNode) -> str:
-    source = cast(str, cell["source"])
+    source = cell_source(cell)
     digest = blake2s(source.encode("utf-8"), digest_size=16).digest()
     return urlsafe_b64encode(digest).decode("ascii").rstrip("=")
 
@@ -296,7 +314,7 @@ def _clip_output_text(text: str, limit: int) -> str:
 
 
 def cell_output_at(cell: NotebookNode, index: int, output_index: int) -> NotebookNode:
-    outputs = cast(list[NotebookNode], cell.get("outputs", []))
+    outputs = cell_outputs(cell)
     count = len(outputs)
     if not 0 <= output_index < count:
         if not outputs:
@@ -311,8 +329,9 @@ def cell_output_at(cell: NotebookNode, index: int, output_index: int) -> Noteboo
     return outputs[output_index]
 
 
-def error_output_text(output: dict[str, Any]) -> str:
-    return "\n".join([f"{output['ename']}: {output['evalue']}", *output["traceback"]])
+def error_output_text(output: NotebookNode) -> str:
+    traceback: list[str] = output["traceback"]
+    return "\n".join([f"{output['ename']}: {output['evalue']}", *traceback])
 
 
 def _is_json_mime(mime_type: str) -> bool:
@@ -329,10 +348,14 @@ def textual_output_mime_types(data: dict[str, object]) -> list[str]:
 
 
 def textual_output_mime(mime_type: str, value: object) -> str:
-    return dumps(value, ensure_ascii=False, indent=2) if _is_json_mime(mime_type) else cast(str, value)
+    if _is_json_mime(mime_type):
+        return dumps(value, ensure_ascii=False, indent=2)
+    if isinstance(value, str):
+        return value
+    raise ValueError(f"Expected text for MIME type {mime_type!r}")
 
 
-def _previewable_output(output: dict[str, Any], mime_type: str | None = None) -> dict[str, Any] | None:
+def _previewable_output(output: NotebookNode, mime_type: str | None = None) -> dict[str, object] | None:
     output_type = output["output_type"]
     if output_type == "stream":
         return {"output_type": output_type, "name": output["name"], "text": output["text"]}
@@ -344,7 +367,7 @@ def _previewable_output(output: dict[str, Any], mime_type: str | None = None) ->
     if output_type not in {"display_data", "execute_result"}:
         return None
 
-    data = output["data"]
+    data: dict[str, object] = output["data"]
     if mime_type is None:
         mime_type = "text/plain"
         text = data.get(mime_type)
@@ -357,7 +380,7 @@ def _previewable_output(output: dict[str, Any], mime_type: str | None = None) ->
         images = []
     if not isinstance(text, str) and not images:
         return None
-    preview: dict[str, Any] = {
+    preview: dict[str, object] = {
         "output_type": output_type,
         "data": {mime_type: text} if isinstance(text, str) else {},
         "metadata": {},
@@ -380,12 +403,12 @@ def cell_output_page(
     output_hash: str | None = None,
 ) -> ReadCellOutput:
     output = cell_output_at(cell, index, output_index)
-    data = output.get("data", {})
+    data: dict[str, object] = output.get("data", {})
     text_mime_types = textual_output_mime_types(data)
     if mime_type is not None and mime_type not in text_mime_types:
         raise ValueError(f"Output {output_index} has no saved textual representation for {mime_type!r}")
     preview = _previewable_output(output, mime_type)
-    cell_id = cast(str, cell["id"])
+    cell_id = cell_identifier(cell)
     stale_message = "Saved output changed. Read it again from offset 0."
     if preview is None:
         if output_hash is not None:
@@ -399,9 +422,12 @@ def cell_output_page(
     elif output_type == "stream":
         fields, key = preview, "text"
     else:
-        fields, key = cast(dict[str, Any], preview["data"]), mime_type or "text/plain"
+        fields = preview["data"]
+        assert isinstance(fields, dict)
+        key = mime_type or "text/plain"
 
     text = fields.get(key)
+    assert text is None or isinstance(text, str)
     current_hash = None
     if text is not None:
         fields[key] = ""
@@ -428,8 +454,10 @@ def cell_output_page(
     return ReadCellOutput(index, cell_id, output_index, preview, offset, next_offset, text_mime_types, current_hash)
 
 
-def _output_preview(output: dict[str, Any], limit: int) -> dict[str, Any] | None:
+def _output_preview(output: dict[str, object], limit: int) -> dict[str, object] | None:
     output_type = output["output_type"]
+    preview: dict[str, object]
+    fields: dict[str, object]
     if output_type == "stream":
         preview = {"output_type": output_type, "name": output["name"], "text": ""}
         fields, key, text = preview, "text", output["text"]
@@ -437,20 +465,26 @@ def _output_preview(output: dict[str, Any], limit: int) -> dict[str, Any] | None
         preview = {"output_type": output_type, "ename": output["ename"], "evalue": "", "traceback": []}
         fields, key, text = preview, "evalue", output["evalue"]
     else:
-        text = output.get("data", {}).get("text/plain")
+        data = output["data"]
+        assert isinstance(data, dict)
+        key = "text/plain"
+        text = data.get(key)
         if not isinstance(text, str):
             return None
-        preview = {**output, "data": {"text/plain": ""}}
-        fields, key = preview["data"], "text/plain"
+        fields = {key: ""}
+        preview = {**output, "data": fields}
 
     available = limit - len(_output_encoder.encode(preview))
     if available < 0:
         return None
+    assert isinstance(text, str)
     fields[key] = _clip_output_text(text, available)
     if output_type == "error":
         remaining = limit - len(_output_encoder.encode(preview))
         frames: list[str] = []
-        for frame in reversed(output["traceback"]):
+        traceback = output["traceback"]
+        assert isinstance(traceback, list)
+        for frame in reversed(traceback):
             separator = 1 if frames else 0
             budget = remaining - separator - 2  # The frame's quotation marks.
             if budget < 0:
@@ -466,7 +500,7 @@ def _output_preview(output: dict[str, Any], limit: int) -> dict[str, Any] | None
     return preview
 
 
-def _output_size(output: dict[str, Any], limit: int) -> int:
+def _output_size(output: dict[str, object], limit: int) -> int:
     size = 0
     for part in _output_encoder.iterencode(output):
         size += len(part)
@@ -476,8 +510,8 @@ def _output_size(output: dict[str, Any], limit: int) -> int:
 
 
 def _fit_output(
-    output: dict[str, Any], size: int, budget: int
-) -> tuple[dict[str, Any] | None, int]:
+    output: dict[str, object], size: int, budget: int
+) -> tuple[dict[str, object] | None, int]:
     if size < budget:
         return deepcopy(output), size + 1
     preview = _output_preview(output, budget - 1)
@@ -487,8 +521,8 @@ def _fit_output(
 
 
 def _limit_outputs(
-    outputs: list[dict[str, Any]], max_output_chars: int
-) -> tuple[list[dict[str, Any]], list[int], bool]:
+    outputs: list[dict[str, object]], max_output_chars: int
+) -> tuple[list[dict[str, object]], list[int], bool]:
     if not outputs:
         return [], [], False
 
@@ -505,7 +539,7 @@ def _limit_outputs(
     remaining -= final_cost
 
     order = sorted(range(len(outputs) - 1), key=sizes.__getitem__)
-    previews: list[dict[str, Any] | None] = [None] * len(outputs)
+    previews: list[dict[str, object] | None] = [None] * len(outputs)
     truncated = False
     for offset, index in enumerate(order):
         # Give any unused share of a smaller output to the outputs that follow.
@@ -517,7 +551,7 @@ def _limit_outputs(
     if remaining and final_cost != final_size + 1:
         final_preview, final_cost = _fit_output(final_output, final_size, final_cost + remaining)
     previews[-1] = final_preview
-    retained: list[dict[str, Any]] = []
+    retained: list[dict[str, object]] = []
     output_indices: list[int] = []
     for index, preview in enumerate(previews):
         if preview is not None:
@@ -527,14 +561,14 @@ def _limit_outputs(
 
 
 def cell_version(index: int, cell: NotebookNode) -> CellVersion:
-    return CellVersion(index, cast(str, cell["id"]), _content_hash(cell))
+    return CellVersion(index, cell_identifier(cell), _content_hash(cell))
 
 
 def cell_output_preview(
     cell: NotebookNode, max_output_chars: int = DEFAULT_MAX_OUTPUT_CHARS
 ) -> CellOutputPreview:
-    outputs = cast(list[dict[str, Any]], cell.get("outputs", []))
-    candidates: list[dict[str, Any]] = []
+    outputs = cell_outputs(cell)
+    candidates: list[dict[str, object]] = []
     original_indices: list[int] = []
     filtered = False
     for index, output in enumerate(outputs):
@@ -556,16 +590,18 @@ def read_cell_result(
     max_output_chars: int = DEFAULT_MAX_OUTPUT_CHARS,
 ) -> ReadCellResult:
     version = cell_version(index, cell)
-    data = cast(dict[str, Any], cell).copy()
+    data: dict[str, object] = dict(cell)
     data.pop("attachments", None)
     if include_outputs and "outputs" in data:
         preview = cell_output_preview(cell, max_output_chars)
         data["outputs"] = preview.outputs
     else:
-        preview = CellOutputPreview([], [], len(data.pop("outputs", [])))
+        data.pop("outputs", None)
+        preview = CellOutputPreview([], [], len(cell_outputs(cell)))
     uri = CELL_URI_TEMPLATE.format(path=quote(str(path), safe=""), cell_id=quote(version.cell_id, safe=""))
+    cell_type: CellType = cell["cell_type"]
     return ReadCellResult(
-        index, version.cell_id, version.content_hash, cast(CellType, cell["cell_type"]), data, uri,
+        index, version.cell_id, version.content_hash, cell_type, data, uri,
         outputs_truncated=preview.outputs_truncated, output_indices=preview.output_indices,
         output_count=preview.output_count, outputs_filtered=preview.outputs_filtered,
     )

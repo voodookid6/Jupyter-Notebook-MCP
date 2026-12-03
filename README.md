@@ -172,6 +172,7 @@ execution and is null if the kernel is absent, dead, starting, or stopping.
 Startup failures and unexpected kernel exits during execution include the final
 4,096 bytes of kernel stderr in the tool error when available.
 
+Run the linter with `uv run --locked ruff check`.
 Run the tests on four parallel workers with `uv run pytest -n 4`.
 Run serially with `uv run pytest`.
 On Windows, each run gets a separate temporary directory under `.pytest-tmp/`.

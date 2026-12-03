@@ -44,6 +44,16 @@ async def call_cell(
     return await call_tool_as(client, name, path, ReadCellResult, **args)
 
 
+def output_previews(result: ReadCellResult) -> list[dict[str, object]]:
+    outputs = result.cell["outputs"]
+    assert isinstance(outputs, list)
+    previews: list[dict[str, object]] = []
+    for output in outputs:
+        assert isinstance(output, dict)
+        previews.append(output)
+    return previews
+
+
 async def call_tool_as(
     client: Client[Transport],
     name: str,

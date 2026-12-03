@@ -2,7 +2,6 @@ from collections.abc import AsyncGenerator, AsyncIterator
 from contextlib import aclosing
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Any, cast
 
 from anyio.to_thread import run_sync
 from fastmcp import Context
@@ -14,6 +13,7 @@ from ._kernel_pool import ExecutionTimeout, KernelPool, KernelStatus
 from ._notebook_store import (
     CellReference,
     CellTarget,
+    cell_identifier,
     cell_output_preview,
     notebook_lock,
     open_notebook,
@@ -25,7 +25,7 @@ _DEFAULT_TIMEOUT_SECONDS = 60
 
 
 class ExecutionTimeoutError(ToolError):
-    def __init__(self, message: str, details: dict[str, Any]) -> None:
+    def __init__(self, message: str, details: dict[str, object]) -> None:
         super().__init__(message)
         self.details = details
 
@@ -36,7 +36,7 @@ class ExecutionTimeoutError(ToolError):
 
 @dataclass(frozen=True)
 class ExecutedCell(CellReference):
-    outputs: list[dict[str, Any]] = field(metadata={
+    outputs: list[dict[str, object]] = field(metadata={
         "description": "Bounded preview of the cell's saved outputs. May contain multiple text, error, or image descriptor entries.",
     })
     outputs_truncated: bool = field(
@@ -72,6 +72,12 @@ class InterruptedKernel:
     interrupted: bool = field(metadata={"description": "True if the running cell reported KeyboardInterrupt and went idle after the request."})
 
 
+def _kernel_pool(ctx: Context) -> KernelPool:
+    pool = ctx.lifespan_context["kernels"]
+    assert isinstance(pool, KernelPool)
+    return pool
+
+
 async def set_kernel_spec(
     ctx: Context, path: str, *, python_executable: str | None = None, kernel_name: str | None = None,
 ) -> KernelSelection:
@@ -81,7 +87,7 @@ async def set_kernel_spec(
         python_executable: Absolute path to a Python interpreter on the server. The server checks that it can import ipykernel_launcher and the ipykernel runtime.
         kernel_name: Name of a Jupyter kernelspec registered on the server. The server checks ipykernel imports for local kernels that launch ipykernel_launcher directly.
     """
-    pool = cast(KernelPool, ctx.lifespan_context["kernels"])
+    pool = _kernel_pool(ctx)
     async with open_notebook(path) as (notebook_path, _):
         try:
             selection = await pool.set_kernel_spec(notebook_path, python_executable, kernel_name)
@@ -148,7 +154,7 @@ async def _execute_cells(
     if timeout <= 0:
         raise ValueError("Cell timeout must be a positive number of seconds")
     async with open_notebook_for_execution(path, targets) as (notebook_path, notebook, selected):
-        pool = cast(KernelPool, ctx.lifespan_context["kernels"])
+        pool = _kernel_pool(ctx)
         timed_out: tuple[int, NotebookNode, ExecutionTimeout] | None = None
         async with pool.use_kernel(notebook_path, notebook) as (client, started):
             client.use_notebook(notebook)
@@ -177,7 +183,7 @@ async def _execute_cells(
                     await ctx.report_progress(offset + 1, total=len(selected), message=f"Cell at index {index}: {outcome}")
                 yield ExecutedCell(
                     index=index,
-                    cell_id=cast(str, executed["id"]),
+                    cell_id=cell_identifier(executed),
                     outputs=preview.outputs,
                     outputs_truncated=preview.outputs_truncated,
                     fresh_kernel=started and offset == 0,
@@ -202,10 +208,10 @@ async def _execute_cells(
                 else:
                     kernel_reset = True
                     recovery = "The interrupt timed out. The kernel was stopped and its in-memory state was lost."
-            details = {
+            details: dict[str, object] = {
                 "error": "execution_timeout",
                 "index": index,
-                "cell_id": cell["id"],
+                "cell_id": cell_identifier(cell),
                 "fresh_kernel": started,
                 "kernel_reset": kernel_reset,
                 **asdict(cell_output_preview(cell)),
@@ -217,7 +223,7 @@ async def kernel_status(ctx: Context, path: str) -> KernelStatus:
     """Check the notebook's kernel liveness and execution status without starting it."""
     notebook_path = await run_sync(Path(path).resolve)
     validate_notebook_path(notebook_path)
-    pool = cast(KernelPool, ctx.lifespan_context["kernels"])
+    pool = _kernel_pool(ctx)
     return await pool.status(notebook_path)
 
 
@@ -225,7 +231,7 @@ async def stop_kernel(ctx: Context, path: str) -> StoppedKernel:
     """Wait for ongoing execution to finish, then stop the kernel and discard its state."""
     notebook_path = await run_sync(Path(path).resolve)
     validate_notebook_path(notebook_path)
-    pool = cast(KernelPool, ctx.lifespan_context["kernels"])
+    pool = _kernel_pool(ctx)
     async with notebook_lock(notebook_path):
         return StoppedKernel(await pool.stop(notebook_path))
 
@@ -236,5 +242,5 @@ async def interrupt_kernel(ctx: Context, path: str) -> InterruptedKernel:
     """
     notebook_path = await run_sync(Path(path).resolve)
     validate_notebook_path(notebook_path)
-    pool = cast(KernelPool, ctx.lifespan_context["kernels"])
+    pool = _kernel_pool(ctx)
     return InterruptedKernel(await pool.interrupt(notebook_path))

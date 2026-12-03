@@ -2,7 +2,6 @@ from base64 import b64decode, b64encode
 from dataclasses import dataclass, field
 from difflib import unified_diff
 from io import StringIO
-from typing import cast
 
 from fastmcp.tools import ToolResult
 from markdown_it import MarkdownIt
@@ -10,14 +9,16 @@ from mcp.types import ImageContent
 
 from ._notebook_store import (
     DEFAULT_MAX_OUTPUT_CHARS,
-    CellVersion,
     CellTarget,
     CellType,
+    CellVersion,
     ReadCellOutput,
     ReadCellResult,
+    cell_identifier,
     cell_index,
     cell_output_at,
     cell_output_page,
+    cell_source,
     cell_version,
     checked_cell_index,
     checked_cells,
@@ -26,7 +27,6 @@ from ._notebook_store import (
     open_cells,
     read_cell_result,
 )
-
 
 _markdown = MarkdownIt("commonmark")
 
@@ -93,7 +93,7 @@ async def notebook_overview(path: str) -> NotebookOverview:
         for index, cell in enumerate(cells):
             if cell["cell_type"] != "markdown":
                 continue
-            source = cast(str, cell["source"])
+            source = cell_source(cell)
             if index == 0:
                 description = source
             tokens = _markdown.parse(source)
@@ -282,7 +282,7 @@ async def edit_cell(
     async with open_cells(path, write=True) as (_, cells):
         position = checked_cell_index(cells, index, cell_id, content_hash)
         cell = cells[position]
-        old_source = cast(str, cell["source"])
+        old_source = cell_source(cell)
         cell["source"] = source
         filename = f"cell/{cell['id']}"
         lines = unified_diff(
@@ -354,7 +354,7 @@ async def move_cell(
         destination = cell_index(cells, new_index, None)
         cell = cells.pop(position)
         cells.insert(destination, cell)
-        return MovedCell(position, destination, cast(str, cell["id"]))
+        return MovedCell(position, destination, cell_identifier(cell))
 
 
 async def remove_cell(
@@ -385,4 +385,4 @@ async def remove_cells(path: str, targets: list[CellTarget]) -> list[RemovedCell
     async with open_cells(path, write=True) as (_, cells):
         selected = checked_cells(cells, targets)
         cells[:] = [cell for position, cell in enumerate(cells) if position not in selected]
-        return [RemovedCell(position, cast(str, cell["id"])) for position, cell in selected.items()]
+        return [RemovedCell(position, cell_identifier(cell)) for position, cell in selected.items()]

@@ -5,7 +5,6 @@ from os import environ, name
 from pathlib import Path
 from sys import executable
 from sysconfig import get_path
-from typing import Any
 from unittest.mock import AsyncMock, patch
 from venv import EnvBuilder
 
@@ -20,7 +19,21 @@ from jupyter_notebook_mcp._notebook_store import DEFAULT_MAX_OUTPUT_CHARS, CellV
 from jupyter_notebook_mcp.notebook_cell_executions import ExecutedCell
 from jupyter_notebook_mcp.notebook_file_tools import EditedCell
 from jupyter_notebook_mcp.server import mcp
-from tests._support import NotebookTestCase, call_cell, call_tool_as, write_notebook
+from tests._support import (
+    NotebookTestCase,
+    call_cell,
+    call_tool_as,
+    output_previews,
+    write_notebook,
+)
+
+
+def _plain_text(output: dict[str, object]) -> str:
+    data = output["data"]
+    assert isinstance(data, dict)
+    text = data["text/plain"]
+    assert isinstance(text, str)
+    return text
 
 
 class NotebookExecutionTests(NotebookTestCase):
@@ -234,7 +247,7 @@ class NotebookExecutionTests(NotebookTestCase):
                 self.assertTrue(saved.outputs_filtered)
                 self.assertEqual(saved.output_count, 3)
                 self.assertEqual(saved.output_indices, [1, 2])
-                display, stream = saved.cell["outputs"]
+                display, stream = output_previews(saved)
                 self.assertEqual(display, descriptor)
                 self.assertEqual(stream["text"], "x" * output_length + "\n")
                 stored = json.loads(self.path.read_bytes())["cells"][result["index"]]["outputs"]
@@ -264,7 +277,7 @@ class NotebookExecutionTests(NotebookTestCase):
             outputs = result.outputs
             self.assertLessEqual(len(json.dumps(outputs, separators=(",", ":"))), DEFAULT_MAX_OUTPUT_CHARS)
             self.assertEqual([output["output_type"] for output in outputs], ["display_data"] * 3)
-            previews = [output["data"]["text/plain"] for output in outputs]
+            previews = [_plain_text(output) for output in outputs]
             for full_text, preview in zip(full_texts, previews, strict=True):
                 self.assertTrue(preview)
                 self.assertTrue(full_text.startswith(preview))
@@ -278,7 +291,7 @@ class NotebookExecutionTests(NotebookTestCase):
                 max_output_chars=7 * DEFAULT_MAX_OUTPUT_CHARS,
             )
             self.assertFalse(saved.outputs_truncated)
-            self.assertEqual([output["data"]["text/plain"] for output in saved.cell["outputs"]], full_texts)
+            self.assertEqual([_plain_text(output) for output in output_previews(saved)], full_texts)
 
     async def test_execution_timeout_applies_to_each_cell(self) -> None:
         output_length = 2 * DEFAULT_MAX_OUTPUT_CHARS
@@ -352,7 +365,7 @@ class NotebookExecutionTests(NotebookTestCase):
                     if tool == "execute_cells":
                         self.assertIs(preview["fresh_kernel"], False)
                         saved = await call_cell(client, "read_cell", self.path, cell_id=quick.cell_id, include_outputs=True)
-                        self.assertEqual(saved.cell["outputs"][0]["text"], "1\n")
+                        self.assertEqual(output_previews(saved)[0]["text"], "1\n")
 
             recovered = await client.call_tool("execute_cell", {**path_arg, **quick_target})
             assert recovered.structured_content is not None
@@ -446,7 +459,7 @@ class NotebookExecutionTests(NotebookTestCase):
             self.assertIs(preview["kernel_reset"], False)
             self.assertEqual(preview["outputs"][0]["ename"], "KeyboardInterrupt")
             saved = await call_cell(client, "read_cell", self.path, index=0, include_outputs=True)
-            self.assertEqual(saved.cell["outputs"][0]["ename"], "KeyboardInterrupt")
+            self.assertEqual(output_previews(saved)[0]["ename"], "KeyboardInterrupt")
 
             reader = await call_tool_as(client, "add_cell", self.path, CellVersion, source="print(sentinel)")
             recovered = await client.call_tool("execute_cell", {
@@ -459,22 +472,26 @@ class NotebookExecutionTests(NotebookTestCase):
     async def test_iopub_recovery_accepts_late_output_and_idle_only_for_the_timed_out_request(self) -> None:
         write_notebook(self.path, source="sentinel = True\nprint('before the timeout', flush=True)")
         path_arg = {"path": str(self.path)}
-        pending: deque[dict[str, Any]] = deque()
+        pending: deque[dict[str, object]] = deque()
         process_message = NotebookClient.process_message
 
         def defer_idle(
-            client: NotebookClient, message: dict[str, Any], cell: NotebookNode, cell_index: int,
+            client: NotebookClient, message: dict[str, object], cell: NotebookNode, cell_index: int,
         ) -> NotebookNode | None:
+            content = message["content"]
+            assert isinstance(content, dict)
             if (
                 not message.get("recovered")
                 and message["msg_type"] == "status"
-                and message["content"]["execution_state"] == "idle"
+                and content["execution_state"] == "idle"
             ):
-                unrelated = {**message["parent_header"], "msg_id": "unrelated-request"}
+                parent_header, header = message["parent_header"], message["header"]
+                assert isinstance(parent_header, dict) and isinstance(header, dict)
+                unrelated = {**parent_header, "msg_id": "unrelated-request"}
                 late_output = {
                     **message,
                     "msg_type": "stream",
-                    "header": {**message["header"], "msg_type": "stream"},
+                    "header": {**header, "msg_type": "stream"},
                     "content": {"name": "stdout", "text": "after the timeout\n"},
                 }
                 pending.extend((
@@ -486,7 +503,7 @@ class NotebookExecutionTests(NotebookTestCase):
                 return None
             return process_message(client, message, cell, cell_index)
 
-        async def deliver_pending(_client: AsyncKernelClient, *, timeout: float) -> dict[str, Any]:
+        async def deliver_pending(_client: AsyncKernelClient, *, timeout: float) -> dict[str, object]:
             return pending.popleft()
 
         async with Client(mcp) as client:
@@ -578,9 +595,11 @@ class NotebookExecutionTests(NotebookTestCase):
         process_message = NotebookClient.process_message
 
         def drop_idle(
-            client: NotebookClient, message: dict[str, Any], cell: NotebookNode, cell_index: int,
+            client: NotebookClient, message: dict[str, object], cell: NotebookNode, cell_index: int,
         ) -> NotebookNode | None:
-            if cell_index == 0 and message["msg_type"] == "status" and message["content"]["execution_state"] == "idle":
+            content = message["content"]
+            assert isinstance(content, dict)
+            if cell_index == 0 and message["msg_type"] == "status" and content["execution_state"] == "idle":
                 return None
             return process_message(client, message, cell, cell_index)
 
@@ -854,7 +873,7 @@ class NotebookExecutionTests(NotebookTestCase):
             _, reader = executed.structured_content["result"]
             self.assertEqual(reader["outputs"][0]["text"], "1\n")
             saved = await call_cell(client, "read_cell", self.path, index=0, include_outputs=True)
-            self.assertEqual(saved.cell["outputs"][0]["text"], "first result\n")
+            self.assertEqual(output_previews(saved)[0]["text"], "first result\n")
 
     async def test_execute_cells_stops_after_the_first_cell_error_by_default(self) -> None:
         write_notebook(self.path, source="print('ran')", output="old output\n")

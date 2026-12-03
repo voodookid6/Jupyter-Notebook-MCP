@@ -1,19 +1,23 @@
 import asyncio
 import os
 import sys
-from typing import IO, cast
+from typing import BinaryIO
 
 if sys.platform == "win32":
     from _winapi import CloseHandle
     from asyncio.windows_utils import PipeHandle, pipe
     from msvcrt import open_osfhandle
 
+    _PipeReader = BinaryIO | PipeHandle
+else:
+    _PipeReader = BinaryIO
+
 
 _MAX_STDERR_BYTES = 4096
 _STDERR_DRAIN_TIMEOUT = 0.25
 
 
-def _open_pipe() -> tuple[IO[bytes], int]:
+def _open_pipe() -> tuple[_PipeReader, int]:
     if sys.platform == "win32":
         # The asyncio proactor needs an overlapped reader. The child uses a regular writer.
         read_handle, write_handle = pipe(overlapped=(True, False))
@@ -24,7 +28,7 @@ def _open_pipe() -> tuple[IO[bytes], int]:
             reader.close()
             CloseHandle(write_handle)
             raise
-        return cast(IO[bytes], reader), writer
+        return reader, writer
 
     read_fd, write_fd = os.pipe()
     try:

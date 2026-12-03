@@ -10,7 +10,6 @@ from queue import Empty
 from subprocess import DEVNULL
 from sys import executable
 from time import monotonic
-from typing import Any, Protocol, cast
 
 from anyio import fail_after, run_process
 from fastmcp.server.lifespan import lifespan
@@ -25,6 +24,7 @@ from nbformat import NotebookNode
 
 from ._async_utils import wait_for_task
 from ._kernel_stderr import KernelStderr
+from ._notebook_store import cell_identifier, notebook_cells
 
 _logger = logging.getLogger(__name__)
 _PYTHON_SETTING = "JUPYTER_NOTEBOOK_MCP_PYTHON_EXECUTABLE"
@@ -48,13 +48,6 @@ class ExecutionTimeout(CellTimeoutError):
     def __init__(self, message: str, *, interrupt_timed_out: bool) -> None:
         super().__init__(message)
         self.interrupt_timed_out = interrupt_timed_out
-
-
-class _KernelManager(Protocol):
-    async def is_alive(self) -> bool: ...
-    async def interrupt_kernel(self) -> None: ...
-    async def shutdown_kernel(self, *, now: bool) -> None: ...
-    async def cleanup_resources(self) -> None: ...
 
 
 class _PythonKernelSpecManager(KernelSpecManager):
@@ -150,9 +143,9 @@ def _make_manager(notebook: NotebookNode, selection: Path | str | None) -> Async
     if selection is not None:
         return _registered_manager(selection)
 
-    metadata = cast(dict[str, object], notebook["metadata"])
+    metadata: dict[str, object] = notebook["metadata"]
     kernelspec = metadata.get("kernelspec")
-    name = cast(dict[str, object], kernelspec).get("name") if isinstance(kernelspec, dict) else None
+    name = kernelspec.get("name") if isinstance(kernelspec, dict) else None
     if isinstance(name, str) and name:
         manager = AsyncKernelManager(kernel_name=name)
         try:
@@ -191,7 +184,7 @@ class _NotebookClient(NotebookClient):
         self._cell_idle = False
         self._interrupt_pending = False
 
-    async def interrupt_cell(self, manager: _KernelManager) -> bool:
+    async def interrupt_cell(self, manager: AsyncKernelManager) -> bool:
         reply = self.task_poll_for_reply
         if self._interrupt_pending or self._cell_idle or reply is None or reply.done():
             return False
@@ -219,7 +212,7 @@ class _NotebookClient(NotebookClient):
         # NBClient replaces the cell's outputs after this hook.
         self.clear_display_id_mapping(cell_index)
 
-    def process_message(self, msg: dict[str, Any], cell: NotebookNode, cell_index: int) -> NotebookNode | None:
+    def process_message(self, msg: dict[str, object], cell: NotebookNode, cell_index: int) -> NotebookNode | None:
         try:
             return super().process_message(msg, cell, cell_index)
         except CellExecutionComplete:
@@ -227,9 +220,11 @@ class _NotebookClient(NotebookClient):
             raise
 
     async def _check_cell_completion(
-        self, *, cell: NotebookNode, cell_index: int, execute_reply: dict[str, Any],
+        self, *, cell: NotebookNode, cell_index: int, execute_reply: dict[str, object],
     ) -> None:
-        if execute_reply["content"].get("timeout_marker") is _TIMEOUT_REPLY:
+        content = execute_reply["content"]
+        assert isinstance(content, dict)
+        if content.get("timeout_marker") is _TIMEOUT_REPLY:
             # NBClient sent the interrupt and waited for the original cell's IOPub idle message.
             timeout = self.timeout
             assert timeout is not None
@@ -238,10 +233,15 @@ class _NotebookClient(NotebookClient):
             return
 
         message = f"Timeout waiting for IOPub output after {self.iopub_timeout} s."
-        assert self.km is not None
+        manager = self.km
+        assert isinstance(manager, AsyncKernelManager)
+        parent_header = execute_reply["parent_header"]
+        assert isinstance(parent_header, dict)
+        msg_id = parent_header["msg_id"]
+        assert isinstance(msg_id, str)
         try:
-            await cast(_KernelManager, self.km).interrupt_kernel()
-            await self._wait_for_cell_idle(execute_reply["parent_header"]["msg_id"], cell, cell_index)
+            await manager.interrupt_kernel()
+            await self._wait_for_cell_idle(msg_id, cell, cell_index)
         except (Empty, TimeoutError) as error:
             raise ExecutionTimeout(message, interrupt_timed_out=True) from error
         raise ExecutionTimeout(message, interrupt_timed_out=False)
@@ -263,16 +263,16 @@ class _NotebookClient(NotebookClient):
         if self.nb is notebook:
             return
 
-        previous_cells = cast(list[NotebookNode], self.nb["cells"])
-        current_cells = cast(list[NotebookNode], notebook["cells"])
-        positions = {cast(str, cell["id"]): index for index, cell in enumerate(current_cells)}
-        display_maps = cast(dict[str, dict[int, list[int]]], self._display_id_map)
+        previous_cells = notebook_cells(self.nb)
+        current_cells = notebook_cells(notebook)
+        positions = {cell_identifier(cell): index for index, cell in enumerate(current_cells)}
+        display_maps: dict[str, dict[int, list[int]]] = self._display_id_map
         # Display references use positional indices. Keep them attached to the same saved outputs.
         for display_id, cell_map in tuple(display_maps.items()):
             updated: dict[int, list[int]] = {}
             for old_index, output_indices in cell_map.items():
                 previous = previous_cells[old_index]
-                new_index = positions.get(cast(str, previous["id"]))
+                new_index = positions.get(cell_identifier(previous))
                 if output_indices and new_index is not None:
                     old_outputs = previous.get("outputs")
                     if old_outputs == current_cells[new_index].get("outputs"):
@@ -286,7 +286,7 @@ class _NotebookClient(NotebookClient):
 
 @dataclass
 class _Kernel:
-    manager: _KernelManager
+    manager: AsyncKernelManager
     client: _NotebookClient
     stderr: KernelStderr
     busy: bool | None = None
@@ -353,7 +353,7 @@ class KernelPool:
             manager = _make_manager(notebook, selection)
             client = _NotebookClient(notebook, manager)
             stderr = KernelStderr()
-            kernel = _Kernel(cast(_KernelManager, manager), client, stderr)
+            kernel = _Kernel(manager, client, stderr)
             self._kernels[path] = kernel
             try:
                 writer = await stderr.open()

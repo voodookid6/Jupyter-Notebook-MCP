@@ -6,7 +6,6 @@ from os import utime
 from threading import Event
 from unittest.mock import Mock, call, patch
 
-
 from fastmcp import Client
 from mcp.types import ImageContent, TextContent
 from nbformat import NotebookNode
@@ -22,9 +21,20 @@ from jupyter_notebook_mcp._notebook_store import (
     notebook_lock,
     open_notebook_for_execution,
 )
+from jupyter_notebook_mcp.notebook_file_tools import (
+    EditedCell,
+    MovedCell,
+    clear_output,
+    read_cell,
+)
 from jupyter_notebook_mcp.server import mcp
-from tests._support import NotebookTestCase, call_cell, call_tool_as, write_notebook
-from jupyter_notebook_mcp.notebook_file_tools import EditedCell, MovedCell, clear_output, read_cell
+from tests._support import (
+    NotebookTestCase,
+    call_cell,
+    call_tool_as,
+    output_previews,
+    write_notebook,
+)
 
 
 class NotebookFileToolTests(NotebookTestCase):
@@ -215,7 +225,7 @@ class NotebookFileToolTests(NotebookTestCase):
         args = {"path": str(self.path), "query": "needle", "limit": 1}
         run_search = _cell_search._run_search
 
-        async def write_before_worker_reads(request: bytes) -> dict[str, object]:
+        async def write_before_worker_reads(request: bytes) -> _cell_search._SearchSuccess | _cell_search._SearchError:
             write_notebook(self.path, source="needle new first\nneedle new second\nneedle new third")
             return await run_search(request)
 
@@ -577,7 +587,8 @@ class NotebookFileToolTests(NotebookTestCase):
             self.assertTrue(preview.outputs_filtered)
             self.assertEqual(preview.output_count, 4)
             self.assertEqual(preview.output_indices, [0, 2, 3])
-            self.assertEqual(preview.cell["outputs"][1:], [
+            outputs = output_previews(preview)
+            self.assertEqual(outputs[1:], [
                 {"output_type": "display_data", "data": {}, "metadata": {},
                  "images": [{"mime_type": "image/png"}, {"mime_type": "image/svg+xml"}]},
                 {"output_type": "execute_result", "data": {"text/plain": "plot"}, "metadata": {}, "execution_count": 1},
@@ -596,7 +607,7 @@ class NotebookFileToolTests(NotebookTestCase):
             descriptor = await client.call_tool("read_cell_output", args)
             self.assertTrue(all(isinstance(item, TextContent) for item in descriptor.content))
             assert descriptor.structured_content is not None
-            self.assertEqual(descriptor.structured_content["output"], preview.cell["outputs"][1])
+            self.assertEqual(descriptor.structured_content["output"], outputs[1])
             self.assertIsNone(descriptor.structured_content["next_offset"])
             rejected = await client.call_tool("read_cell_output", {**args, "mime_type": "image/png"}, raise_on_error=False)
             self.assertTrue(rejected.is_error)
@@ -637,21 +648,23 @@ class NotebookFileToolTests(NotebookTestCase):
             preview = await call_cell(client, "read_cell", self.path, index=0, include_outputs=True)
             self.assertTrue(preview.outputs_truncated)
             self.assertFalse(preview.outputs_filtered)
-            limited = preview.cell["outputs"]
+            limited = output_previews(preview)
             self.assertLessEqual(
                 len(json.dumps(limited, separators=(",", ":"), ensure_ascii=False)), DEFAULT_MAX_OUTPUT_CHARS,
             )
             first, second = limited
             self.assertEqual(first["text"], "first stream\n")
-            self.assertTrue(output.startswith(second["text"]))
-            self.assertTrue(second["text"])
+            second_text = second["text"]
+            assert isinstance(second_text, str)
+            self.assertTrue(output.startswith(second_text))
+            self.assertTrue(second_text)
 
             expanded = await call_cell(
                 client, "read_cell", self.path, index=0,
                 include_outputs=True, max_output_chars=5 * DEFAULT_MAX_OUTPUT_CHARS,
             )
             self.assertFalse(expanded.outputs_truncated)
-            self.assertEqual([item["text"] for item in expanded.cell["outputs"]], ["first stream\n", output])
+            self.assertEqual([item["text"] for item in output_previews(expanded)], ["first stream\n", output])
             batch = await client.call_tool(
                 "read_cells", {"path": str(self.path), "indices": [0], "include_outputs": True},
             )
@@ -662,9 +675,11 @@ class NotebookFileToolTests(NotebookTestCase):
             self.path.write_text(json.dumps(notebook), encoding="utf-8")
             preview = await call_cell(client, "read_cell", self.path, index=0, include_outputs=True)
             self.assertTrue(preview.outputs_truncated)
-            large, small = preview.cell["outputs"]
+            large, small = output_previews(preview)
             self.assertEqual(small["text"], "first stream\n")
-            self.assertTrue(output.startswith(large["text"]))
+            large_text = large["text"]
+            assert isinstance(large_text, str)
+            self.assertTrue(output.startswith(large_text))
             self.assertGreater(len(json.dumps(large, separators=(",", ":"))), DEFAULT_MAX_OUTPUT_CHARS * 3 // 4)
 
     async def test_output_preview_prioritizes_the_final_error(self) -> None:
@@ -681,9 +696,11 @@ class NotebookFileToolTests(NotebookTestCase):
             result = await call_cell(client, "read_cell", self.path, index=0, include_outputs=True)
             self.assertTrue(result.outputs_truncated)
             self.assertEqual(result.output_indices, [0, 1])
-            stream, actual_error = result.cell["outputs"]
-            self.assertTrue(stream["text"])
-            self.assertLess(len(stream["text"]), len(stream_text))
+            stream, actual_error = output_previews(result)
+            preview_text = stream["text"]
+            assert isinstance(preview_text, str)
+            self.assertTrue(preview_text)
+            self.assertLess(len(preview_text), len(stream_text))
             self.assertEqual(actual_error, error)
 
             error["traceback"] = ["outer frame", "inner frame " + stream_text]
@@ -691,14 +708,16 @@ class NotebookFileToolTests(NotebookTestCase):
             result = await call_cell(client, "read_cell", self.path, index=0, include_outputs=True)
             self.assertTrue(result.outputs_truncated)
             self.assertEqual(result.output_indices, [1])
-            [actual_error] = result.cell["outputs"]
+            [actual_error] = output_previews(result)
             batch = await client.call_tool(
                 "read_cells", {"path": str(self.path), "indices": [0], "include_outputs": True},
             )
             self.assertEqual(batch.structured_content, {"result": [asdict(result)]})
             self.assertEqual(actual_error["ename"], "ValueError")
             self.assertEqual(actual_error["evalue"], "example")
-            [frame] = actual_error["traceback"]
+            traceback = actual_error["traceback"]
+            assert isinstance(traceback, list)
+            [frame] = traceback
             self.assertTrue(frame.startswith("inner frame "))
             self.assertLess(len(frame), len(error["traceback"][-1]))
             self.assertLessEqual(
@@ -788,7 +807,7 @@ class NotebookFileToolTests(NotebookTestCase):
         async with Client(mcp) as client:
             first = await call_cell(client, "read_cell", self.path, index=0)
             second = await call_tool_as(client, "add_cell", self.path, CellVersion, source="print(2)")
-            third = await call_tool_as(client, "add_cell", self.path, CellVersion, source="print(3)")
+            await call_tool_as(client, "add_cell", self.path, CellVersion, source="print(3)")
 
             moved = await call_tool_as(
                 client, "move_cell", self.path, MovedCell,
@@ -807,7 +826,6 @@ class NotebookFileToolTests(NotebookTestCase):
 
     async def test_move_cell_by_id(self) -> None:
         async with Client(mcp) as client:
-            first = await call_cell(client, "read_cell", self.path, index=0)
             second = await call_tool_as(client, "add_cell", self.path, CellVersion, source="print(2)")
             moved = await call_tool_as(
                 client, "move_cell", self.path, MovedCell,

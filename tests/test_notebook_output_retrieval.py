@@ -3,7 +3,7 @@ import json
 from fastmcp import Client
 
 from jupyter_notebook_mcp.server import mcp
-from tests._support import NotebookTestCase, call_cell, write_notebook
+from tests._support import NotebookTestCase, call_cell, output_previews, write_notebook
 
 
 def serialized_size(value: object) -> int:
@@ -75,7 +75,7 @@ class NotebookOutputRetrievalTests(NotebookTestCase):
             self.assertEqual(preview.output_count, 1)
             self.assertEqual(preview.output_indices, [0])
             self.assertFalse(preview.outputs_truncated)
-            [descriptor] = preview.cell["outputs"]
+            [descriptor] = output_previews(preview)
             self.assertEqual(descriptor["images"], [{"mime_type": "image/png"}])
 
             result = await client.call_tool("read_cell_output", {

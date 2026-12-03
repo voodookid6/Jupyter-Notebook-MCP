@@ -11,14 +11,17 @@ from itertools import islice
 from json import JSONDecodeError, dumps, load, loads
 from pathlib import Path
 from sys import executable, stdin, stdout
-from typing import Any, cast
+from typing import TypedDict, cast
 
 from anyio.to_thread import run_sync
 from nbformat import NotebookNode
 
 from ._async_utils import wait_for_task
 from ._notebook_store import (
+    cell_identifier,
     cell_index,
+    cell_outputs,
+    cell_source,
     error_output_text,
     notebook_lock,
     open_cells,
@@ -54,6 +57,31 @@ class CellSearchResult:
     next_offset: int | None = field(
         default=None, metadata={"description": "Cached offset for the next page of the same search, or null on the last page."},
     )
+
+
+class _MatchPayload(TypedDict):
+    index: int
+    cell_id: str
+    line_number: int
+    line: str
+    output_index: int | None
+    line_truncated: bool
+    mime_type: str | None
+
+
+class _ResultPayload(TypedDict):
+    matches: list[_MatchPayload]
+    truncated: bool
+    next_offset: int | None
+
+
+class _SearchSuccess(TypedDict):
+    result: _ResultPayload
+    next_match: _MatchPayload | None
+
+
+class _SearchError(TypedDict):
+    error: str
 
 
 _NotebookRevision = tuple[int, int, int, int, int]
@@ -124,14 +152,16 @@ async def search_cells(
 
         request = {**search, "limit": limit, "offset": offset, "resume": resume}
         response = await _run_search(dumps(request).encode("utf-8"))
-        next_match = response.get("next_match")
+        next_match = response["next_match"] if "result" in response else None
         if resume is not None or next_match is not None:
             # The lock serializes MCP calls in this process. Other editors can write during the search.
             current_revision = await run_sync(_notebook_revision, notebook_path)
             if revision is None or revision != current_revision:
                 raise ValueError("Notebook changed during search. Restart the search with offset 0.")
-        if next_match is not None and revision is not None:
-            next_key = (search_key, response["result"]["next_offset"])
+        if next_match is not None and revision is not None and "result" in response:
+            next_offset = response["result"]["next_offset"]
+            assert next_offset is not None
+            next_key = (search_key, next_offset)
             _search_checkpoints[next_key] = (revision, CellSearchMatch(**next_match))
             _search_checkpoints.move_to_end(next_key)
             if len(_search_checkpoints) > _MAX_SEARCH_CHECKPOINTS:
@@ -146,7 +176,7 @@ async def search_cells(
     )
 
 
-async def _run_search(request: bytes) -> dict[str, Any]:
+async def _run_search(request: bytes) -> _SearchSuccess | _SearchError:
     # A backtracking regex can hold the GIL, so a worker thread cannot isolate it.
     process = await create_subprocess_exec(
         executable, "-m", "jupyter_notebook_mcp._cell_search",
@@ -180,18 +210,20 @@ async def _run_search(request: bytes) -> dict[str, Any]:
     if process.returncode != 0:
         raise RuntimeError(f"Notebook search worker failed (exit code {process.returncode}){detail}")
     try:
-        return cast(dict[str, Any], loads(output))
+        # The worker and parent run the same module and share this response format.
+        return cast(_SearchSuccess | _SearchError, loads(output))
     except (JSONDecodeError, UnicodeDecodeError) as error:
         raise RuntimeError(f"Notebook search worker returned an invalid response{detail}") from error
 
 
 def _output_search_text(output: NotebookNode, start_mime_type: str | None) -> Iterator[tuple[str | None, str]]:
     if output["output_type"] == "stream":
-        yield None, cast(str, output["text"])
+        text: str = output["text"]
+        yield None, text
     elif output["output_type"] == "error":
         yield None, error_output_text(output)
     else:
-        data = cast(dict[str, object], output.get("data", {}))
+        data: dict[str, object] = output.get("data", {})
         mime_types = textual_output_mime_types(data)
         if start_mime_type is not None:
             mime_types = mime_types[mime_types.index(start_mime_type):]
@@ -204,9 +236,9 @@ def _cell_search_text(
 ) -> Iterator[tuple[int | None, str | None, str]]:
     start_output = checkpoint.output_index if checkpoint is not None else None
     if start_output is None:
-        yield None, None, cast(str, cell["source"])
+        yield None, None, cell_source(cell)
     if search_outputs:
-        outputs = cast(list[NotebookNode], cell.get("outputs", []))
+        outputs = cell_outputs(cell)
         for output_index in range(start_output or 0, len(outputs)):
             start_mime_type = checkpoint.mime_type if checkpoint is not None and output_index == start_output else None
             for mime_type, text in _output_search_text(outputs[output_index], start_mime_type):
@@ -240,7 +272,7 @@ async def _search_saved_notebook(
             positions = positions[bisect_left(positions, resume.index):]
         for index in positions:
             cell = cells[index]
-            cell_id = cast(str, cell["id"])
+            cell_id = cell_identifier(cell)
             checkpoint = resume if resume is not None and index == resume.index else None
             for output_index, mime_type, text in _cell_search_text(cell, search_outputs, checkpoint):
                 skipped_lines = 0

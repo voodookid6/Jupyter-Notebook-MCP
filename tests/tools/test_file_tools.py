@@ -7,6 +7,7 @@ from fastmcp import Client
 from mcp.types import AudioContent, ImageContent, TextContent
 
 from jupyter_notebook_mcp.notebook_data.file_store import (
+    CellReference,
     CellVersion,
 )
 from jupyter_notebook_mcp.server import mcp
@@ -492,16 +493,17 @@ class NotebookFileToolTests(NotebookTestCase):
             self.assertTrue(stale.is_error)
             self.assertEqual(self.path.read_bytes(), before)
 
-            cleared = await call_tool_as(client, "clear_output", self.path, CellVersion, cell_id=original.cell_id, content_hash=original.content_hash)
+            cleared = await call_tool_as(
+                client, "clear_output", self.path, CellReference, cell_id=original.cell_id, content_hash=original.content_hash,
+            )
             saved = await call_cell(client, "read_cell", self.path, index=0, include_outputs=True)
-            self.assertEqual(cleared, CellVersion(saved.index, saved.cell_id, saved.content_hash))
+            self.assertEqual(cleared, CellReference(saved.index, saved.cell_id))
             self.assertEqual(saved.cell, {**original.cell, "outputs": [], "execution_count": None})
             self.assertEqual(saved.content_hash, original.content_hash)
 
     async def test_clear_outputs_validates_the_batch_and_returns_cells_in_request_order(self) -> None:
         async with Client(mcp) as client:
             first = await call_cell(client, "read_cell", self.path, index=0)
-            first_version = CellVersion(first.index, first.cell_id, first.content_hash)
             markdown = await call_tool_as(client, "add_cell", self.path, CellVersion, source="# Notes", cell_type="markdown")
             last = await call_tool_as(client, "add_cell", self.path, CellVersion, source="print(2)")
             notebook = json.loads(self.path.read_bytes())
@@ -530,7 +532,10 @@ class NotebookFileToolTests(NotebookTestCase):
                 await call_cell(client, "read_cell", self.path, index=position, include_outputs=True)
                 for position in (last.index, first.index)
             ]
-            self.assertEqual(result.structured_content, {"result": [asdict(last), asdict(first_version)]})
+            self.assertEqual(result.structured_content, {"result": [
+                {"index": last.index, "cell_id": last.cell_id},
+                {"index": first.index, "cell_id": first.cell_id},
+            ]})
             self.assertEqual([cell.cell["outputs"] for cell in saved], [[], []])
             self.assertEqual([cell.cell["execution_count"] for cell in saved], [None, None])
             saved_markdown = await call_cell(client, "read_cell", self.path, index=markdown.index)

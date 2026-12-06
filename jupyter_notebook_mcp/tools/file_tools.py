@@ -427,8 +427,8 @@ async def clear_output(
     content_hash: str,
     index: int | None = None,
     cell_id: str | None = None,
-) -> CellVersion:
-    """Clear a code cell's saved outputs and reset its execution count. Provide exactly one selector.
+) -> CellReference:
+    """Clear saved outputs, reset the execution count, and return the cell's ID and position. Provide exactly one selector.
 
     Args:
         content_hash: Current source hash.
@@ -439,10 +439,10 @@ async def clear_output(
     return cleared[0]
 
 
-async def clear_outputs(path: str, targets: list[CellTarget]) -> list[CellVersion]:
+async def clear_outputs(path: str, targets: list[CellTarget]) -> list[CellReference]:
     """Clear saved outputs and reset execution counts in one save after validating every target.
 
-    Results follow request order.
+    Return cell IDs and positions in request order.
 
     Args:
         targets: Nonempty list of distinct code cells, each with one selector and its current source hash.
@@ -454,7 +454,7 @@ async def clear_outputs(path: str, targets: list[CellTarget]) -> list[CellVersio
         for cell in selected.values():
             cell["outputs"] = []
             cell["execution_count"] = None
-        return [cell_version(index, cell) for index, cell in selected.items()]
+        return [CellReference(index, cell_identifier(cell)) for index, cell in selected.items()]
 
 
 async def move_cell(

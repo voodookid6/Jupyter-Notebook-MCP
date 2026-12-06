@@ -1,6 +1,7 @@
 import json
 import sys
 from pathlib import Path
+from re import fullmatch
 from tempfile import TemporaryDirectory
 from typing import Literal, TypeVar
 from unittest import IsolatedAsyncioTestCase
@@ -13,6 +14,21 @@ from jupyter_notebook_mcp.tools.file_tools import ReadCellResult
 
 Transport = TypeVar("Transport", bound=ClientTransport)
 ResultT = TypeVar("ResultT", bound=object)
+
+
+def hash_from_hint(result: ReadCellResult) -> str:
+    match = fullmatch(
+        r'After reviewing the cell source, pass `content_hash="([A-Za-z0-9_-]+)"` as a literal argument\.',
+        result.content_hash_hint,
+    )
+    assert match is not None, result.content_hash_hint
+    return match[1]
+
+
+class ReadCellWithHash(ReadCellResult):
+    @property
+    def content_hash(self) -> str:
+        return hash_from_hint(self)
 
 
 def media_client() -> Client[StdioTransport]:
@@ -44,8 +60,8 @@ def write_notebook(
 
 async def call_cell(
     client: Client[Transport], name: Literal["read_cell"], path: Path, **args: str | int | bool
-) -> ReadCellResult:
-    return await call_tool_as(client, name, path, ReadCellResult, **args)
+) -> ReadCellWithHash:
+    return await call_tool_as(client, name, path, ReadCellWithHash, **args)
 
 
 def output_previews(result: ReadCellResult) -> list[dict[str, object]]:

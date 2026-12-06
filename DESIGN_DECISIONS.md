@@ -12,6 +12,10 @@ The decisions below describe the reasoning behind the current design. They are t
 
 The content hash represents the source code the agent has seen. It answers whether that source has changed, rather than whether every aspect of the cell is unchanged. Outputs, metadata and execution counts can change independently without invalidating the agent's understanding of the code. Cell identity and source version are separate concepts, so identical sources having identical hashes is acceptable.
 
+In Code Mode, a workflow can forward a bare hash directly from a read to an edit or execution and show the agent only the final result. `read_cell` and `read_cells` return `content_hash_hint` to prompt the agent to review the cell source and then pass the exact hash as a literal argument. A workflow that automatically forwards the hash now has to extract it from the hint. That extra step makes it harder to skip source review by accident during ordinary tool chaining. The server checks that the hash matches the current source.
+
+`edit_cell` and `add_cell` return the hash directly. The agent is allowed to chain it because it already knows the source it supplied.
+
 ### Notebook save conflicts
 
 The existing locking, validation and save checks are intended to make conflicts uncommon in normal use. Notebook execution can have side effects that cannot generally be rolled back, so transactional execution would introduce complexity without providing a complete solution. Additional safeguards are worth considering if a realistic failure case is found that the existing checks do not cover.

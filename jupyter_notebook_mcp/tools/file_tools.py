@@ -14,6 +14,7 @@ from mcp.types import AudioContent, ImageContent, TextContent
 from nbformat import NotebookNode
 
 from ..notebook_data.file_store import (
+    CellReference,
     CellTarget,
     CellType,
     CellVersion,
@@ -70,7 +71,10 @@ class NotebookOverview:
 
 
 @dataclass(frozen=True)
-class ReadCellResult(CellVersion):
+class ReadCellResult(CellReference):
+    content_hash_hint: str = field(metadata={
+        "description": "Literal content_hash argument to pass after reviewing the cell source.",
+    })
     cell_type: CellType
     cell: dict[str, object] = field(metadata={"description": "Cell data with full source and any requested output previews."})
     uri: str = field(metadata={"description": "MCP resource URI for this cell."})
@@ -162,8 +166,9 @@ def _read_cell_result(
         preview = CellOutputPreview([], [], len(cell_outputs(cell)))
     uri = CELL_URI_TEMPLATE.format(path=quote(str(path), safe=""), cell_id=quote(version.cell_id, safe=""))
     cell_type: CellType = cell["cell_type"]
+    hint = f'After reviewing the cell source, pass `content_hash="{version.content_hash}"` as a literal argument.'
     return ReadCellResult(
-        index, version.cell_id, version.content_hash, cell_type, data, uri,
+        index, version.cell_id, hint, cell_type, data, uri,
         outputs_truncated=preview.outputs_truncated, output_indices=preview.output_indices,
         output_count=preview.output_count, outputs_filtered=preview.outputs_filtered,
     )
@@ -177,7 +182,7 @@ async def read_cell(
     include_outputs: bool = False,
     max_output_chars: int = DEFAULT_MAX_OUTPUT_CHARS,
 ) -> ReadCellResult:
-    """Read a cell's full source and `content_hash`. Provide exactly one selector.
+    """Read a cell's full source and `content_hash_hint`. Provide exactly one selector.
 
     Args:
         index: Zero-based cell position.
@@ -202,7 +207,7 @@ async def read_cells(
     *,
     include_outputs: bool = False,
 ) -> list[ReadCellResult]:
-    """Read full cell sources and hashes in request order. Provide either `indices` or `cell_ids`.
+    """Read full cell sources and `content_hash_hint` values in request order. Provide either `indices` or `cell_ids`.
 
     Args:
         indices: Zero-based cell positions.

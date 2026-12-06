@@ -49,8 +49,9 @@ or read_cells to inspect the full source of relevant cells.
 
 Prefer cell IDs when positions may change. Pass the latest source content_hash
 when editing, moving, removing, clearing outputs, or executing a cell.
-The content_hash changes when the source changes; use the hash returned by
-edit_cell for subsequent operations without rereading the cell.
+After reviewing a cell's source from read_cell or read_cells, use the literal
+content_hash argument shown in its content_hash_hint. The hash changes when
+the source changes. Reuse the new hash returned by edit_cell without rereading.
 If the hash is stale, reread the cell before retrying. edit_cell replaces the full source.
 
 Use set_kernel_spec once per notebook path to choose a Python executable or
@@ -169,7 +170,7 @@ _configure_optional_tools(
     security=ResourceSecurity(exempt_params={"path"}),
 )
 async def cell_resource(cell_id: str, path: str) -> str:
-    """Read a notebook cell by ID, including its source hash for edits, removals, or execution."""
+    """Read a notebook cell by ID, including its source and content_hash_hint."""
     return dumps(asdict(await read_cell(path, cell_id=cell_id)))
 
 

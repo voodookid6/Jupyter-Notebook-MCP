@@ -18,7 +18,13 @@ from jupyter_notebook_mcp.notebook_data.file_store import (
 )
 from jupyter_notebook_mcp.server import mcp
 from jupyter_notebook_mcp.tools.file_tools import EditedCell, clear_output, read_cell
-from tests._support import NotebookTestCase, call_cell, call_tool_as, write_notebook
+from tests._support import (
+    NotebookTestCase,
+    call_cell,
+    call_tool_as,
+    hash_from_hint,
+    write_notebook,
+)
 
 
 class FileStoreTests(NotebookTestCase):
@@ -97,10 +103,11 @@ class FileStoreTests(NotebookTestCase):
                         await create_notebook_file(str(path))
                         return
                     original = await read_cell(str(path), index=0)
+                    content_hash = hash_from_hint(original)
                     if operation == "edit":
-                        await clear_output(str(path), original.content_hash, index=0)
+                        await clear_output(str(path), content_hash, index=0)
                     else:
-                        target = CellTarget(original.content_hash, index=0)
+                        target = CellTarget(content_hash, index=0)
                         async with open_notebook_for_execution(str(path), [target]) as (_, _, selected):
                             selected[0]["outputs"] = []
 

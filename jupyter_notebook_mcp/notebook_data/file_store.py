@@ -245,7 +245,7 @@ def checked_cell_index(
 ) -> int:
     position = cell_index(cells, index, cell_id)
     if content_hash != _content_hash(cells[position]):
-        raise ValueError("Cell version mismatch. Read it again and use the returned content_hash.")
+        raise ValueError("Cell version mismatch. Call read_cell again and use the hash in content_hash_hint.")
     return position
 
 

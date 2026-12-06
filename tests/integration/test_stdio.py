@@ -123,6 +123,11 @@ class NotebookStdioTests(NotebookTestCase):
             assert read_schema is not None
             read_fields = read_schema["properties"]["result"]["items"]["properties"]
             self.assertIn("preview order", read_fields["output_indices"]["description"])
+            single_cell_schema = tools_by_name["read_cell"].output_schema
+            assert single_cell_schema is not None
+            for fields in (single_cell_schema["properties"], read_fields):
+                self.assertIn("content_hash_hint", fields)
+                self.assertNotIn("content_hash", fields)
 
             execution_schema = tools_by_name["execute_cells"].output_schema
             assert execution_schema is not None

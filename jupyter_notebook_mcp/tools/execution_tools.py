@@ -19,7 +19,7 @@ from ..kernel_management.kernel_specs import (
 )
 from ..notebook_data.file_store import (
     CellReference,
-    CellTarget,
+    ExecutionCellTarget,
     cell_identifier,
     notebook_lock,
     open_notebook,
@@ -88,6 +88,7 @@ def _kernel_pool(ctx: Context) -> KernelPool:
 
 async def set_kernel_spec(
     ctx: Context, path: str, *, python_executable: str | None = None, kernelspec: KernelSpecInput | None = None,
+    notebook_key: str | None = None,
 ) -> KernelSelection:
     """Select the kernel for future executions. Provide exactly one option. Stop a live kernel before changing its selection.
 
@@ -98,7 +99,7 @@ async def set_kernel_spec(
             Jupyter expands placeholders such as {connection_file} and {resource_dir}.
     """
     pool = _kernel_pool(ctx)
-    async with open_notebook(path) as (notebook_path, _):
+    async with open_notebook(path, notebook_key=notebook_key) as (notebook_path, _):
         try:
             selection = await pool.set_kernel_spec(notebook_path, python_executable, kernelspec)
         except KernelLookupError as error:
@@ -114,6 +115,7 @@ async def set_kernel_spec(
 
 async def execute_code(
     ctx: Context, path: str, code: str, *, timeout: int = _DEFAULT_TIMEOUT_SECONDS,
+    notebook_key: str | None = None,
 ) -> ExecutedCode:
     """Send source directly to the notebook's kernel and return a bounded output preview.
 
@@ -124,7 +126,7 @@ async def execute_code(
     """
     if timeout <= 0:
         raise ValueError("Cell timeout must be a positive number of seconds")
-    async with open_notebook(path) as (notebook_path, notebook):
+    async with open_notebook(path, notebook_key=notebook_key) as (notebook_path, notebook):
         capture = NotebookNode(source=code, metadata={}, outputs=[])
         pool = _kernel_pool(ctx)
         timed_out: KernelCellTimeout | None = None
@@ -150,22 +152,25 @@ async def execute_code(
 async def execute_cell(
     ctx: Context,
     path: str,
-    content_hash: str,
+    content_hash: str | None = None,
     index: int | None = None,
     cell_id: str | None = None,
     *,
     timeout: int = _DEFAULT_TIMEOUT_SECONDS,
+    notebook_key: str | None = None,
 ) -> ExecutedCell:
     """Run one code cell, save its outputs, and return a preview. Provide exactly one selector.
 
     Args:
-        content_hash: Current source hash.
+        content_hash: Current source hash. Omit only when executing a locked cell by cell_id.
         index: Zero-based cell position.
         cell_id: Cell ID.
         timeout: Maximum time in seconds to wait for the execution reply.
     """
-    target = CellTarget(content_hash, index=index, cell_id=cell_id)
-    executed = [result async for result in _execute_cells(ctx, path, [target], timeout=timeout, report_progress=False)]
+    target = ExecutionCellTarget(content_hash, index=index, cell_id=cell_id)
+    executed = [result async for result in _execute_cells(
+        ctx, path, [target], timeout=timeout, report_progress=False, notebook_key=notebook_key,
+    )]
     return executed[0]
 
 
@@ -183,20 +188,22 @@ class ExecutedCells:
 async def execute_cells(
     ctx: Context,
     path: str,
-    targets: list[CellTarget],
+    targets: list[ExecutionCellTarget],
     *,
     timeout: int = _DEFAULT_TIMEOUT_SECONDS,
     continue_on_error: bool = False,
+    notebook_key: str | None = None,
 ) -> ExecutedCells:
     """Validate all targets, run each cell once in first-occurrence order, and save outputs once. A timeout ends the batch.
 
     Args:
-        targets: Nonempty list of code cell targets, each with one selector and its current source hash.
+        targets: Nonempty list of code cell targets. Include each current source hash unless executing a locked cell by cell_id.
         timeout: Maximum time in seconds per cell to wait for the execution reply.
         continue_on_error: Run later cells after a kernel-reported cell error.
     """
     async with aclosing(_execute_cells(
         ctx, path, targets, timeout=timeout, continue_on_error=continue_on_error, report_progress=True,
+        notebook_key=notebook_key,
     )) as results:
         return ExecutedCells([result async for result in results])
 
@@ -204,15 +211,16 @@ async def execute_cells(
 async def _execute_cells(
     ctx: Context,
     path: str,
-    targets: list[CellTarget],
+    targets: list[ExecutionCellTarget],
     *,
     timeout: int,
     continue_on_error: bool = False,
     report_progress: bool,
+    notebook_key: str | None = None,
 ) -> AsyncGenerator[ExecutedCell, None]:
     if timeout <= 0:
         raise ValueError("Cell timeout must be a positive number of seconds")
-    async with open_notebook_for_execution(path, targets) as (notebook_path, notebook, selected):
+    async with open_notebook_for_execution(path, targets, notebook_key=notebook_key) as (notebook_path, notebook, selected):
         pool = _kernel_pool(ctx)
         timed_out: tuple[int, NotebookNode, KernelCellTimeout] | None = None
         async with pool.use_kernel(notebook_path, notebook) as (client, started):

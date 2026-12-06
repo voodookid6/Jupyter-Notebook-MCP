@@ -59,6 +59,16 @@ For Claude Code, Codex, or Gemini CLI, the client's command must be on your `PAT
 
 For another MCP client or manual setup, run `jupyter-notebook-mcp-install mcp-json` and use the printed `command` and `args` to add a stdio server. For Cursor or Claude Desktop, add `--config PATH` to the installer command if you use a custom config file. Reopen your client after registering.
 
+### Change arguments on an existing registration
+
+Use `--update` to change server flags while keeping the configured executable, environment, and other settings. For example, to enable cell locking and remove the direct-execution flag from an existing Codex registration, run:
+
+```sh
+jupyter-notebook-mcp-install codex --update --enable-cell-locking --no-allow-direct-execute
+```
+
+Only the flags you specify change. A `--no-…` option removes that launch argument. If you enabled the feature with a server environment variable, that setting still applies. With `--update`, you can use `--config PATH` for a registration outside the client's default user configuration. Restart your client to load the new arguments. To upgrade the package itself, use the package manager you installed it with.
+
 ### Limit notebook kernels
 
 The default is 20 kernels per server. To change it, set `JUPYTER_NOTEBOOK_MCP_MAX_KERNELS` to a positive integer in the server's `env` and restart the MCP client. The limit includes kernels that are starting, idle, or shutting down.
@@ -80,6 +90,18 @@ The same option works with `jupyter-notebook-mcp-install mcp-json` to generate a
 ### Enable image and audio retrieval
 
 `read_cell_image` and `read_cell_audio` are disabled by default. For clients that support native MCP media, pass `--allow-media-tools` to the installer. In a manual configuration, add the flag to the server's `args` or set `JUPYTER_NOTEBOOK_MCP_ALLOW_MEDIA_TOOLS` to `1` or `true` in its `env`. Restart the MCP client to apply the change. Output previews still list media descriptors.
+
+### Use notebook keys and cell locks for handoffs
+
+Consider enabling this for work that spans several notebooks or passes between agents. If an agent mixes up a notebook path and a reference from a different notebook, the server rejects the operation before it changes or runs anything.
+
+For less capable models, the requirement gives them a clear first step before they edit or run a notebook. The cost is another value to carry forward and another possible retry if they lose it. For more capable models that already inspect notebooks before working, the extra cost is mostly passing the reference on each call. The check can still catch a target mix-up after a context reset or handoff.
+
+Lock code cells you have reviewed and want another agent to rerun, such as setup or validation cells. Start each one with a purpose comment such as `# validation`. The overview shows that comment so the next agent can tell what the cell is for before running it. Locking requires the current source hash. The server checks the saved source and position on later runs, so the next agent can run the cell without passing the hash again.
+
+Leave this mode off for quick tasks on one known notebook when the extra lookup and argument add more friction than value. During active editing, leave cells unlocked so the agent can freely revise and rearrange the notebook. A locked cell blocks insertions, removals, and moves that would shift its position. With the mode off, saved locks are inactive. When you enable the mode again, saved locks protect their cells. If the source or position changed, the agent must unlock the cell, review it, and lock it again before hashless execution can resume.
+
+Both features are off by default and enabled by the same setting. Pass `--enable-cell-locking` to the installer or add it to the server's `args`. You can also set `JUPYTER_NOTEBOOK_MCP_ENABLE_CELL_LOCKING` to `1` or `true` in the server's `env`. Restart the MCP client to apply the change.
 
 ## Try it on a notebook
 

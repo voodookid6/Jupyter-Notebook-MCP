@@ -14,19 +14,31 @@ from mcp.types import AudioContent, ImageContent, TextContent
 from nbformat import NotebookNode
 
 from ..notebook_data.file_store import (
+    EXECUTION_LOCK_METADATA_KEY,
+    NOTEBOOK_KEY_METADATA_KEY,
+    CellLockHeader,
     CellReference,
     CellTarget,
     CellType,
     CellVersion,
+    HashlessExecutableCell,
+    LockedCell,
     cell_identifier,
     cell_index,
+    cell_lock_header,
     cell_source,
     cell_version,
+    cells_executable_without_hash,
     checked_cell_index,
     checked_cells,
     create_notebook_file,
+    new_notebook_key,
+    notebook_cells,
     notebook_format,
     open_cells,
+    open_notebook,
+    record_execution_lock,
+    remove_execution_lock,
 )
 from ..notebook_data.output_formatting import (
     DEFAULT_MAX_OUTPUT_CHARS,
@@ -55,6 +67,13 @@ class CreatedNotebook:
 
 
 @dataclass(frozen=True)
+class KeyedNotebook(CreatedNotebook):
+    notebook_key: str = field(metadata={
+        "description": "Stable key returned by create_notebook or notebook_overview for this path.",
+    })
+
+
+@dataclass(frozen=True)
 class NotebookHeading:
     index: int = field(metadata={"description": "Zero-based position of the Markdown cell."})
     level: int = field(metadata={"description": "Markdown heading level from 1 to 6."})
@@ -68,6 +87,23 @@ class NotebookOverview:
         "description": "At most one entry per Markdown cell, for its first top-level heading. Entries are in notebook order.",
     })
     description: str | None = field(metadata={"description": "Full source of cell 0 if it is Markdown, otherwise null."})
+
+
+@dataclass(frozen=True)
+class NotebookOverviewWithLocks(KeyedNotebook, NotebookOverview):
+    path: str = field(metadata={"description": "Absolute notebook path."})
+    cells_executable_without_hash: list[HashlessExecutableCell] = field(metadata={
+        "description": "Cells with valid execution locks. Execute these by cell_id without content_hash.",
+    })
+    cell_header: CellLockHeader | None = field(metadata={
+        "description": "Cell ID and first-line purpose comment for the selected code cell, if it has a valid comment.",
+    })
+
+
+@dataclass(frozen=True)
+class UnlockedCell:
+    cell_id: str
+    unlocked: bool
 
 
 @dataclass(frozen=True)
@@ -114,37 +150,113 @@ async def create_notebook(path: str) -> CreatedNotebook:
     Args:
         path: New .ipynb path in an existing directory.
     """
+    return CreatedNotebook(await _create_notebook(path))
+
+
+async def create_notebook_with_key(path: str) -> KeyedNotebook:
+    """Create an empty notebook at an unused path and return its absolute path.
+
+    Args:
+        path: New .ipynb path in an existing directory.
+    """
+    key = new_notebook_key()
+    return KeyedNotebook(await _create_notebook(path, notebook_key=key), key)
+
+
+async def _create_notebook(path: str, *, notebook_key: str | None = None) -> str:
     try:
-        notebook_path = await create_notebook_file(path)
+        notebook_path = await create_notebook_file(path, notebook_key=notebook_key)
     except FileNotFoundError as error:
         raise ToolError(str(error)) from error
-    return CreatedNotebook(str(notebook_path))
+    return str(notebook_path)
 
 
 async def notebook_overview(path: str) -> NotebookOverview:
     """Return the cell count and first top-level heading per Markdown cell in notebook order."""
     async with open_cells(path) as (_, cells):
-        description = None
-        headings: list[NotebookHeading] = []
-        for index, cell in enumerate(cells):
-            if cell["cell_type"] != "markdown":
+        return _notebook_structure(cells)
+
+
+async def notebook_overview_with_locks(
+    path: str, *, index: int | None = None, cell_id: str | None = None,
+) -> NotebookOverviewWithLocks:
+    """Return notebook structure and cells that can execute without a hash. Optionally include one cell header.
+
+    Save a notebook key on the first overview if the notebook has no key yet.
+
+    Args:
+        index: Zero-based position of the cell whose header to include.
+        cell_id: ID of the cell whose header to include.
+    """
+    async with open_notebook(path, ensure_key=True) as (notebook_path, notebook):
+        cells = notebook_cells(notebook)
+        structure = _notebook_structure(cells)
+        header = None
+        if index is not None or cell_id is not None:
+            position = cell_index(cells, index, cell_id)
+            header = cell_lock_header(cells[position])
+        return NotebookOverviewWithLocks(
+            structure.cell_count, structure.headings, structure.description,
+            path=str(notebook_path), notebook_key=notebook["metadata"][NOTEBOOK_KEY_METADATA_KEY],
+            cells_executable_without_hash=cells_executable_without_hash(notebook), cell_header=header,
+        )
+
+
+def _notebook_structure(cells: list[NotebookNode]) -> NotebookOverview:
+    description = None
+    headings: list[NotebookHeading] = []
+    for index, cell in enumerate(cells):
+        if cell["cell_type"] != "markdown":
+            continue
+        source = cell_source(cell)
+        if index == 0:
+            description = source
+        tokens = _markdown.parse(source)
+        for position, token in enumerate(tokens):
+            if token.type != "heading_open" or token.level != 0:
                 continue
-            source = cell_source(cell)
-            if index == 0:
-                description = source
-            tokens = _markdown.parse(source)
-            for position, token in enumerate(tokens):
-                if token.type != "heading_open" or token.level != 0:
-                    continue
-                inline = tokens[position + 1]
-                title = "".join(
-                    " " if part.type in {"softbreak", "hardbreak"} else part.content
-                    for part in inline.children or []
-                    if part.type in {"text", "code_inline", "image", "softbreak", "hardbreak"}
-                ).strip()
-                headings.append(NotebookHeading(index, int(token.tag[1:]), title))
-                break
-        return NotebookOverview(len(cells), headings, description)
+            inline = tokens[position + 1]
+            title = "".join(
+                " " if part.type in {"softbreak", "hardbreak"} else part.content
+                for part in inline.children or []
+                if part.type in {"text", "code_inline", "image", "softbreak", "hardbreak"}
+            ).strip()
+            headings.append(NotebookHeading(index, int(token.tag[1:]), title))
+            break
+    return NotebookOverview(len(cells), headings, description)
+
+
+async def lock_cell_to_allow_hashless_execution(
+    path: str, cell_header: CellLockHeader, content_hash: str, *, notebook_key: str | None = None,
+) -> LockedCell:
+    """Lock a code cell's source and position so it can run by cell_id without a content_hash.
+
+    The cell must start with a purpose comment such as `# validation`.
+    Edits, removals, and operations that shift its index require unlocking the cell first.
+
+    Args:
+        cell_header: Cell ID and purpose comment from notebook_overview for the selected cell.
+        content_hash: Current source hash. Use the hint from read_cell after reviewing the cell, or the hash from add_cell or edit_cell for source you supplied.
+    """
+    async with open_cells(path, write=True, notebook_key=notebook_key) as (_, cells):
+        return record_execution_lock(cells, cell_header, content_hash)
+
+
+async def unlock_cell_and_disallow_hashless_execution(
+    path: str, content_hash: str, index: int | None = None, cell_id: str | None = None,
+    *, notebook_key: str | None = None,
+) -> UnlockedCell:
+    """Remove an execution lock so the cell can be edited, removed, or moved. Provide exactly one selector.
+
+    Args:
+        content_hash: Current source hash. If stale, call read_cell and retry with the hash in content_hash_hint.
+        index: Zero-based cell position.
+        cell_id: Cell ID.
+    """
+    async with open_cells(path, write=True, notebook_key=notebook_key) as (_, cells):
+        position = checked_cell_index(cells, index, cell_id, content_hash)
+        cell = cells[position]
+        return UnlockedCell(cell_identifier(cell), remove_execution_lock(cell))
 
 
 def _read_cell_result(
@@ -157,6 +269,9 @@ def _read_cell_result(
 ) -> ReadCellResult:
     version = cell_version(index, cell)
     data: dict[str, object] = dict(cell)
+    metadata: dict[str, object] = dict(cell["metadata"])
+    metadata.pop(EXECUTION_LOCK_METADATA_KEY, None)
+    data["metadata"] = metadata
     data.pop("attachments", None)
     if include_outputs and "outputs" in data:
         preview = cell_output_preview(cell, max_output_chars)
@@ -368,6 +483,8 @@ async def add_cell(
     cell_type: CellType = "code",
     index: int | None = None,
     cell_id: str | None = None,
+    *,
+    notebook_key: str | None = None,
 ) -> CellVersion:
     """Insert a cell before one selector, or append when both selectors are omitted.
 
@@ -376,7 +493,7 @@ async def add_cell(
         index: Zero-based insertion position. The cell count appends.
         cell_id: ID of the anchor cell.
     """
-    async with open_cells(path, write=True) as (_, cells):
+    async with open_cells(path, write=True, notebook_key=notebook_key) as (_, cells):
         end = len(cells)
         if cell_id is None and (index is None or index == end):
             position = end
@@ -393,6 +510,8 @@ async def edit_cell(
     content_hash: str,
     index: int | None = None,
     cell_id: str | None = None,
+    *,
+    notebook_key: str | None = None,
 ) -> EditedCell:
     """Replace a cell's full source and return its new hash and diff. Provide exactly one selector.
 
@@ -402,7 +521,7 @@ async def edit_cell(
         index: Zero-based cell position.
         cell_id: Cell ID.
     """
-    async with open_cells(path, write=True) as (_, cells):
+    async with open_cells(path, write=True, notebook_key=notebook_key) as (_, cells):
         position = checked_cell_index(cells, index, cell_id, content_hash)
         cell = cells[position]
         old_source = cell_source(cell)
@@ -427,6 +546,8 @@ async def clear_output(
     content_hash: str,
     index: int | None = None,
     cell_id: str | None = None,
+    *,
+    notebook_key: str | None = None,
 ) -> CellReference:
     """Clear saved outputs, reset the execution count, and return the cell's ID and position. Provide exactly one selector.
 
@@ -435,11 +556,13 @@ async def clear_output(
         index: Zero-based cell position.
         cell_id: Cell ID.
     """
-    cleared = await clear_outputs(path, [CellTarget(content_hash, index=index, cell_id=cell_id)])
+    cleared = await clear_outputs(path, [CellTarget(content_hash, index=index, cell_id=cell_id)], notebook_key=notebook_key)
     return cleared[0]
 
 
-async def clear_outputs(path: str, targets: list[CellTarget]) -> list[CellReference]:
+async def clear_outputs(
+    path: str, targets: list[CellTarget], *, notebook_key: str | None = None,
+) -> list[CellReference]:
     """Clear saved outputs and reset execution counts in one save after validating every target.
 
     Return cell IDs and positions in request order.
@@ -447,7 +570,7 @@ async def clear_outputs(path: str, targets: list[CellTarget]) -> list[CellRefere
     Args:
         targets: Nonempty list of distinct code cells, each with one selector and its current source hash.
     """
-    async with open_cells(path, write=True) as (_, cells):
+    async with open_cells(path, write=True, notebook_key=notebook_key) as (_, cells):
         selected = checked_cells(cells, targets)
         if any(cell["cell_type"] != "code" for cell in selected.values()):
             raise ValueError("Only code cell outputs can be cleared")
@@ -463,6 +586,8 @@ async def move_cell(
     new_index: int,
     index: int | None = None,
     cell_id: str | None = None,
+    *,
+    notebook_key: str | None = None,
 ) -> MovedCell:
     """Move one cell and return its old and new positions. Provide exactly one selector.
 
@@ -472,7 +597,7 @@ async def move_cell(
         index: Zero-based cell position.
         cell_id: Cell ID.
     """
-    async with open_cells(path, write=True) as (_, cells):
+    async with open_cells(path, write=True, notebook_key=notebook_key) as (_, cells):
         position = checked_cell_index(cells, index, cell_id, content_hash)
         destination = cell_index(cells, new_index, None)
         cell = cells.pop(position)
@@ -485,6 +610,8 @@ async def remove_cell(
     content_hash: str,
     index: int | None = None,
     cell_id: str | None = None,
+    *,
+    notebook_key: str | None = None,
 ) -> RemovedCell:
     """Remove one cell and return its ID and former position. Provide exactly one selector.
 
@@ -493,17 +620,19 @@ async def remove_cell(
         index: Zero-based cell position.
         cell_id: Cell ID.
     """
-    removed = await remove_cells(path, [CellTarget(content_hash, index=index, cell_id=cell_id)])
+    removed = await remove_cells(path, [CellTarget(content_hash, index=index, cell_id=cell_id)], notebook_key=notebook_key)
     return removed[0]
 
 
-async def remove_cells(path: str, targets: list[CellTarget]) -> list[RemovedCell]:
+async def remove_cells(
+    path: str, targets: list[CellTarget], *, notebook_key: str | None = None,
+) -> list[RemovedCell]:
     """Remove cells in one save after validating every target. Results follow request order.
 
     Args:
         targets: Nonempty list of distinct cells, each with one selector and its current source hash.
     """
-    async with open_cells(path, write=True) as (_, cells):
+    async with open_cells(path, write=True, notebook_key=notebook_key) as (_, cells):
         selected = checked_cells(cells, targets)
         cells[:] = [cell for position, cell in enumerate(cells) if position not in selected]
         return [RemovedCell(position, cell_identifier(cell)) for position, cell in selected.items()]

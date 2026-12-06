@@ -6,12 +6,156 @@ from urllib.parse import quote
 
 from fastmcp import Client
 from fastmcp.client.transports import StdioTransport
+from fastmcp.exceptions import ToolError
 from mcp.types import TextContent, TextResourceContents
 
 from tests._support import NotebookTestCase, call_cell, media_client, write_notebook
 
 
 class NotebookStdioTests(NotebookTestCase):
+    async def test_require_notebook_key_gates_writes_and_execution(self) -> None:
+        command = ["-m", "jupyter_notebook_mcp"]
+        path = self.directory / "keyed notebook.ipynb"
+        transport = StdioTransport(
+            sys.executable, [*command, "--enable-cell-locking", "--allow-direct-execute"], keep_alive=False,
+        )
+        async with Client(transport) as client:
+            assert client.instructions is not None
+            self.assertIn("The notebook key is a knowledge check", client.instructions)
+            self.assertIn("run the cell without reading its source first", client.instructions)
+            tools = {tool.name: tool for tool in await client.list_tools()}
+            unkeyed_tools = {"create_notebook", "notebook_overview", "interrupt_kernel", "stop_kernel"}
+            for tool in tools.values():
+                assert tool.annotations is not None
+                keyed = not tool.annotations.read_only_hint and tool.name not in unkeyed_tools
+                self.assertEqual("notebook_key" in tool.input_schema["properties"], keyed, tool.name)
+                self.assertEqual("notebook_key" in tool.input_schema.get("required", []), keyed, tool.name)
+            for name in ("create_notebook", "notebook_overview"):
+                schema = tools[name].output_schema
+                assert schema is not None
+                self.assertTrue({"path", "notebook_key"} <= set(schema["required"]))
+
+            created = await client.call_tool("create_notebook", {"path": str(path)})
+            keys = created.structured_content
+            assert keys is not None
+            self.assertEqual(keys["path"], str(path))
+            self.assertIsInstance(keys["notebook_key"], str)
+            self.assertEqual(len(keys["notebook_key"]), 8)
+            initial = path.read_bytes()
+            metadata_key = "jupyter_notebook_mcp_notebook_key"
+            self.assertEqual(json.loads(initial)["metadata"][metadata_key], keys["notebook_key"])
+            other_initial = self.path.read_bytes()
+            for args, message in (
+                ({"path": str(path)}, "notebook_overview returns the notebook_key"),
+                ({**keys, "path": str(self.path)}, "notebook_key does not match path"),
+                ({**keys, "path": str(self.directory / "missing notebook.ipynb")}, r"missing notebook\.ipynb"),
+            ):
+                with self.assertRaisesRegex(ToolError, message):
+                    await client.call_tool("add_cell", {**args, "source": "print(42)"})
+            self.assertEqual(path.read_bytes(), initial)
+            self.assertEqual(self.path.read_bytes(), other_initial)
+
+            overviews = await asyncio.gather(*(
+                client.call_tool("notebook_overview", {"path": str(self.path)}) for _ in range(2)
+            ))
+            saved_key = json.loads(self.path.read_bytes())["metadata"][metadata_key]
+            self.assertEqual(len(saved_key), 8)
+            self.assertNotEqual(saved_key, keys["notebook_key"])
+            for overview in overviews:
+                assert overview.structured_content is not None
+                self.assertEqual(overview.structured_content["notebook_key"], saved_key)
+
+            source = "# validation\nprint(42)"
+            added = await client.call_tool("add_cell", {**keys, "source": source})
+            assert added.structured_content is not None
+            cell_id = added.structured_content["cell_id"]
+            with self.assertRaisesRegex(ToolError, "index 0.*read_cell.*content_hash_hint.*notebook_overview.*lock_cell"):
+                await client.call_tool("execute_cells", {**keys, "targets": [{"cell_id": cell_id}]})
+            read = await call_cell(client, "read_cell", path, cell_id=cell_id)
+            self.assertEqual(read.cell["source"], source)
+            with self.assertRaises(ToolError):
+                await client.call_tool("execute_code", {"path": str(path), "code": "print(42)"})
+            with self.assertRaisesRegex(ToolError, "Cell version mismatch"):
+                await client.call_tool("execute_cell", {**keys, "cell_id": cell_id, "content_hash": "stale"})
+            discovery = await client.call_tool("notebook_overview", {"path": str(path), "cell_id": cell_id})
+            assert discovery.structured_content is not None
+            header = discovery.structured_content["cell_header"]
+            self.assertEqual(header, {"cell_id": cell_id, "comment": "# validation"})
+            await client.call_tool(
+                "lock_cell_to_allow_hashless_execution", {**keys, "cell_header": header, "content_hash": read.content_hash},
+            )
+            await client.call_tool("set_kernel_spec", {**keys, "python_executable": sys.executable})
+            executed_cell = await client.call_tool("execute_cell", {**keys, "cell_id": cell_id})
+            assert executed_cell.structured_content is not None
+            self.assertEqual(executed_cell.structured_content["outputs"][0]["text"], "42\n")
+            executed = await client.call_tool("execute_cells", {**keys, "targets": [{"cell_id": cell_id}]})
+            assert executed.structured_content is not None
+            self.assertEqual(executed.structured_content["result"][0]["outputs"][0]["text"], "42\n")
+            renamed_path = path.with_name("renamed notebook.ipynb")
+            path.rename(renamed_path)
+            path_arg = {"path": str(path)}
+            interrupted = await client.call_tool("interrupt_kernel", path_arg)
+            self.assertEqual(interrupted.structured_content, {"interrupted": False})
+            stopped = await client.call_tool("stop_kernel", path_arg)
+            self.assertEqual(stopped.structured_content, {"stopped": True})
+            renamed_path.rename(path)
+
+        enabled_transport = StdioTransport(
+            sys.executable, command, env={"JUPYTER_NOTEBOOK_MCP_ENABLE_CELL_LOCKING": "true"}, keep_alive=False,
+        )
+        async with Client(enabled_transport) as client:
+            alias = path.parent / ".." / path.parent.name / path.name
+            initial = path.read_bytes()
+            overview = await client.call_tool("notebook_overview", {"path": str(alias)})
+            assert overview.structured_content is not None
+            self.assertEqual(overview.structured_content["path"], keys["path"])
+            self.assertEqual(overview.structured_content["notebook_key"], keys["notebook_key"])
+            self.assertEqual(overview.structured_content["cell_count"], 1)
+            self.assertEqual(overview.structured_content["cells_executable_without_hash"], [
+                {"cell_id": cell_id, "index": 0, "comment": "# validation"},
+            ])
+            self.assertEqual(path.read_bytes(), initial)
+
+        transport = StdioTransport(
+            sys.executable, command, env={"JUPYTER_NOTEBOOK_MCP_ENABLE_CELL_LOCKING": "0"}, keep_alive=False,
+        )
+        async with Client(transport) as client:
+            unkeyed = {"path": str(path), "cell_id": cell_id}
+            for name, args in (
+                ("execute_cell", unkeyed),
+                ("execute_cells", {"path": str(path), "targets": [{"cell_id": cell_id}]}),
+            ):
+                with self.subTest(tool=name):
+                    with self.assertRaisesRegex(ToolError, "read_cell.*content_hash_hint.*ask the user to enable --enable-cell-locking"):
+                        await client.call_tool(name, args)
+            edited = await client.call_tool(
+                "edit_cell", {**unkeyed, "content_hash": read.content_hash, "source": "# validation\nprint(43)"},
+            )
+            assert edited.structured_content is not None
+            current_hash = edited.structured_content["content_hash"]
+
+        async with Client(enabled_transport) as client:
+            overview = await client.call_tool("notebook_overview", {"path": str(path)})
+            assert overview.structured_content is not None
+            self.assertEqual(overview.structured_content["cells_executable_without_hash"], [])
+            target = {**keys, "cell_id": cell_id}
+            with self.assertRaisesRegex(ToolError, "is stale"):
+                await client.call_tool("execute_cell", target)
+            with self.assertRaises(ToolError):
+                await client.call_tool("execute_cell", {**target, "content_hash": current_hash})
+            await client.call_tool(
+                "unlock_cell_and_disallow_hashless_execution", {**keys, "cell_id": cell_id, "content_hash": current_hash},
+            )
+            reviewed = await call_cell(client, "read_cell", path, cell_id=cell_id)
+            self.assertEqual(reviewed.cell["source"], "# validation\nprint(43)")
+            await client.call_tool("lock_cell_to_allow_hashless_execution", {
+                **keys, "cell_header": {"cell_id": cell_id, "comment": "# validation"}, "content_hash": reviewed.content_hash,
+            })
+            await client.call_tool("set_kernel_spec", {**keys, "python_executable": sys.executable})
+            executed = await client.call_tool("execute_cell", {**keys, "cell_id": cell_id})
+            assert executed.structured_content is not None
+            self.assertEqual(executed.structured_content["outputs"][0]["text"], "43\n")
+
     async def test_cli_flags_enable_optional_tools_with_instructions(self) -> None:
         transport = StdioTransport(
             sys.executable, ["-m", "jupyter_notebook_mcp", "--allow-direct-execute", "--allow-media-tools"],
@@ -103,6 +247,7 @@ class NotebookStdioTests(NotebookTestCase):
                     self.assertIs(hints.open_world_hint, tool.name in {"execute_cell", "execute_cells"})
 
             tools_by_name = {tool.name: tool for tool in tools}
+            self.assertNotIn("notebook_key", tools_by_name["add_cell"].input_schema["properties"])
             for name in ("execute_cell", "execute_cells"):
                 self.assertNotIn("python_executable", tools_by_name[name].input_schema["properties"])
                 self.assertNotIn("kernelspec", tools_by_name[name].input_schema["properties"])

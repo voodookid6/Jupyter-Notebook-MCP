@@ -1,9 +1,12 @@
 import asyncio
 import json
+import sys
 from base64 import b64decode
 from dataclasses import asdict
 
 from fastmcp import Client
+from fastmcp.client.transports import StdioTransport
+from fastmcp.exceptions import ToolError
 from mcp.types import AudioContent, ImageContent, TextContent
 
 from jupyter_notebook_mcp.notebook_data.file_store import (
@@ -89,6 +92,129 @@ class NotebookFileToolTests(NotebookTestCase):
                 "description": description,
             })
             self.assertEqual(self.path.read_bytes(), before)
+
+    async def test_execution_lock_rejects_source_changes_and_index_shifts_until_unlocked(self) -> None:
+        write_notebook(self.path, source="print(1)\n# setup arg")
+        path = {"path": str(self.path)}
+        transport = StdioTransport(sys.executable, ["-m", "jupyter_notebook_mcp", "--require-notebook-key"], keep_alive=False)
+        async with Client(transport) as client:
+            overview = await client.call_tool("notebook_overview", {**path, "index": 0})
+            assert overview.structured_content is not None
+            keyed = {**path, "notebook_key": overview.structured_content["notebook_key"]}
+            self.assertIsNone(overview.structured_content["cell_header"])
+            prior_cell = await call_cell(client, "read_cell", self.path, index=0)
+            previous = {"cell_id": prior_cell.cell_id, "content_hash": prior_cell.content_hash}
+            lock_tool = "lock_cell_to_allow_hashless_execution"
+            with self.assertRaisesRegex(ToolError, "Start the cell with a purpose comment"):
+                await client.call_tool(lock_tool, {
+                    **keyed, "cell_header": {"cell_id": prior_cell.cell_id, "comment": "# setup arg"},
+                    "content_hash": prior_cell.content_hash,
+                })
+
+            source = "# validation\nprint(42)"
+            added = await client.call_tool("add_cell", {**keyed, "source": source})
+            assert added.structured_content is not None
+            overview = await client.call_tool("notebook_overview", {**path, "cell_id": added.structured_content["cell_id"]})
+            assert overview.structured_content is not None
+            header = overview.structured_content["cell_header"]
+            self.assertEqual(header, {
+                "cell_id": added.structured_content["cell_id"], "comment": "# validation",
+            })
+            cell_id = header["cell_id"]
+            target = {"cell_id": cell_id, "content_hash": added.structured_content["content_hash"]}
+            lock_args = {**keyed, "cell_header": header, "content_hash": target["content_hash"]}
+
+            for args, reason in (
+                ({**lock_args, "content_hash": "stale"}, "Cell version mismatch"),
+                ({**lock_args, "cell_header": {**header, "comment": "# forged purpose"}}, "purpose comment does not match"),
+                ({**keyed, "cell_header": header}, "content_hash"),
+            ):
+                with self.assertRaisesRegex(ToolError, reason):
+                    await client.call_tool(lock_tool, args)
+            await client.call_tool("add_cell", {**keyed, "index": 0, "source": "# moves the cell before locking"})
+            locked_index = 2
+            notebook = json.loads(self.path.read_bytes())
+            notebook["cells"][locked_index]["metadata"]["tags"] = ["keep"]
+            self.path.write_text(json.dumps(notebook), encoding="utf-8")
+            locked = await client.call_tool(lock_tool, lock_args)
+            self.assertEqual(locked.structured_content, {
+                "cell_id": cell_id, "index": locked_index, "can_execute_without_hash": True,
+            })
+
+            unchanged = await client.call_tool("edit_cell", {**keyed, **target, "source": source})
+            assert unchanged.structured_content is not None
+            self.assertEqual(unchanged.structured_content["diff"], "")
+
+            before = self.path.read_bytes()
+            saved = await call_cell(client, "read_cell", self.path, cell_id=cell_id)
+            self.assertEqual(saved.cell["metadata"], {"tags": ["keep"]})
+            batch = await client.call_tool("read_cells", {**path, "cell_ids": [cell_id]})
+            assert batch.structured_content is not None
+            self.assertEqual(batch.structured_content["result"][0]["cell"]["metadata"], {"tags": ["keep"]})
+            self.assertEqual(self.path.read_bytes(), before)
+            for name, args in (
+                ("edit_cell", {**target, "source": "print('changed')"}),
+                ("remove_cell", target),
+                ("move_cell", {**target, "new_index": 0}),
+                ("add_cell", {"index": locked_index, "source": "# shifts the locked cell"}),
+                ("move_cell", {**previous, "new_index": locked_index}),
+                ("remove_cells", {"targets": [previous]}),
+            ):
+                with self.subTest(name=name, args=args):
+                    with self.assertRaisesRegex(ToolError, "unlock_cell_and_disallow_hashless_execution"):
+                        await client.call_tool(name, {**keyed, **args})
+                    self.assertEqual(self.path.read_bytes(), before)
+
+            await client.call_tool("add_cell", {**keyed, "source": "# after the locked cell"})
+            await client.call_tool("clear_output", {**keyed, **target})
+            with self.assertRaisesRegex(ToolError, f"Retry with cell_id={cell_id!r} to run this cell"):
+                await client.call_tool("execute_cell", {**keyed, "index": locked_index})
+
+            notebook = json.loads(self.path.read_bytes())
+            self.assertNotIn("jupyter_notebook_mcp_execution_locks", notebook["metadata"])
+            self.assertEqual(notebook["cells"][locked_index]["metadata"]["jupyter_notebook_mcp_execution_lock"], {
+                **target, "index": locked_index,
+            })
+            notebook["cells"][locked_index]["source"] = "# validation\nprint('changed outside MCP')"
+            self.path.write_text(json.dumps(notebook), encoding="utf-8")
+            overview = await client.call_tool("notebook_overview", path)
+            assert overview.structured_content is not None
+            self.assertEqual(overview.structured_content["cells_executable_without_hash"], [])
+            current = await call_cell(client, "read_cell", self.path, cell_id=cell_id)
+            self.assertNotEqual(current.content_hash, target["content_hash"])
+            for name, args in (
+                ("execute_cell", {"cell_id": cell_id}),
+                ("execute_cell", {"cell_id": cell_id, "content_hash": current.content_hash}),
+                ("execute_cells", {"targets": [{"cell_id": cell_id}]}),
+                (lock_tool, {"cell_header": header, "content_hash": current.content_hash}),
+            ):
+                with self.subTest(tool=name, args=args):
+                    with self.assertRaisesRegex(ToolError, "is stale.*read_cell.*content_hash_hint.*unlock_cell"):
+                        await client.call_tool(name, {**keyed, **args})
+
+            unlock_tool = "unlock_cell_and_disallow_hashless_execution"
+            with self.assertRaisesRegex(ToolError, "Cell version mismatch"):
+                await client.call_tool(unlock_tool, {**keyed, **target})
+            before = self.path.read_bytes()
+            for name, args in (
+                ("edit_cell", {"cell_id": cell_id, "content_hash": current.content_hash, "source": "print('change')"}),
+                ("add_cell", {"index": locked_index, "source": "# shifts the stale locked cell"}),
+                ("remove_cell", previous),
+            ):
+                with self.subTest(tool=name):
+                    with self.assertRaisesRegex(ToolError, unlock_tool):
+                        await client.call_tool(name, {**keyed, **args})
+                    self.assertEqual(self.path.read_bytes(), before)
+            unlock_args = {**keyed, "index": locked_index, "content_hash": current.content_hash}
+            with self.assertRaises(ToolError):
+                await client.call_tool(unlock_tool, {**unlock_args, "cell_id": cell_id})
+            unlocked = await client.call_tool(unlock_tool, unlock_args)
+            self.assertEqual(unlocked.structured_content, {"cell_id": cell_id, "unlocked": True})
+            with self.assertRaisesRegex(ToolError, "read_cell.*content_hash_hint.*of this cell.*lock_cell_to_allow_hashless_execution"):
+                await client.call_tool("execute_cell", {**keyed, "cell_id": cell_id})
+            await client.call_tool("remove_cell", {**keyed, **previous})
+            moved = await call_cell(client, "read_cell", self.path, cell_id=cell_id)
+            self.assertEqual(moved.index, locked_index - 1)
 
     async def test_read_by_index_and_id_with_optional_outputs(self) -> None:
         before = self.path.read_bytes()

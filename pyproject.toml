@@ -9,6 +9,7 @@ dependencies = [
     "markdown-it-py>=4.3.0,<5",
     "nbclient>=0.11.0,<0.12",
     "nbformat>=5.11.1,<6",
+    "tomlkit>=0.13,<1",
     "traitlets>=5.13,<6",
 ]
 

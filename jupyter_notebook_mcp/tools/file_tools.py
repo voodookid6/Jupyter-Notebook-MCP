@@ -7,6 +7,7 @@ from types import MappingProxyType
 from typing import Literal
 from urllib.parse import quote
 
+from fastmcp.exceptions import ToolError
 from fastmcp.tools import ToolResult
 from markdown_it import MarkdownIt
 from mcp.types import AudioContent, ImageContent, TextContent
@@ -109,7 +110,11 @@ async def create_notebook(path: str) -> CreatedNotebook:
     Args:
         path: New .ipynb path in an existing directory.
     """
-    return CreatedNotebook(str(await create_notebook_file(path)))
+    try:
+        notebook_path = await create_notebook_file(path)
+    except FileNotFoundError as error:
+        raise ToolError(str(error)) from error
+    return CreatedNotebook(str(notebook_path))
 
 
 async def notebook_overview(path: str) -> NotebookOverview:

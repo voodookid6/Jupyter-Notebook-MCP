@@ -46,6 +46,23 @@ class NotebookFileToolTests(NotebookTestCase):
             self.assertTrue(rejected.is_error)
             self.assertFalse(wrong_extension.exists())
 
+    async def test_create_notebook_reports_missing_parent_directory(self) -> None:
+        parent = self.directory / "missing directory"
+        async with Client(mcp) as client:
+            rejected = await client.call_tool(
+                "create_notebook", {"path": str(parent / "new notebook.ipynb")}, raise_on_error=False,
+            )
+
+        self.assertTrue(rejected.is_error)
+        [error] = rejected.content
+        assert isinstance(error, TextContent)
+        self.assertEqual(
+            error.text,
+            f"Notebook parent directory does not exist: {parent}. "
+            "Create it first or choose a path in an existing directory.",
+        )
+        self.assertFalse(parent.exists())
+
     async def test_notebook_overview_returns_cell_count_and_markdown_headings(self) -> None:
         write_notebook(self.path, source="# Code comment")
         description = "# **Setup** ###\n\nSetup details.\n\n## Notes"

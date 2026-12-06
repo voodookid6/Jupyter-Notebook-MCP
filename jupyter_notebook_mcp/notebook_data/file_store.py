@@ -138,6 +138,13 @@ def _save_notebook(path: Path, notebook: NotebookNode, original_mtime_ns: int | 
                 if getattr(error, "winerror", None) not in (5, 32) or attempt == 3:
                     raise
                 sleep(0.01)
+    except FileNotFoundError as error:
+        if original_mtime_ns is None and temp_path is None:
+            raise FileNotFoundError(
+                f"Notebook parent directory does not exist: {path.parent}. "
+                "Create it first or choose a path in an existing directory."
+            ) from error
+        raise
     finally:
         if temp_path is not None:
             temp_path.unlink(missing_ok=True)

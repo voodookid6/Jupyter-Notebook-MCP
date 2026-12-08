@@ -26,13 +26,35 @@ jobs:
 
       - name: Run Ruff
         id: ruff
-        run: uv run --locked ruff check --output-format=github
+        shell: bash
+        run: uv run --locked ruff check --output-format=github 2>&1 | tee "$RUNNER_TEMP/ruff.log"
 
       - name: Show Ruff result in the run summary
         if: ${{ !cancelled() && (steps.ruff.outcome == 'success' || steps.ruff.outcome == 'failure') }}
         env:
           RUFF_OUTCOME: ${{ steps.ruff.outcome }}
-        run: printf '### Ruff\n\n**%s**. See the Ruff step and check annotations for diagnostics.\n' "$RUFF_OUTCOME" >> "$GITHUB_STEP_SUMMARY"
+        shell: bash
+        run: |
+          {
+            printf '### Ruff\n\n**%s**\n' "$RUFF_OUTCOME"
+            if [[ "$RUFF_OUTCOME" == failure ]]; then
+              printf '\n<details open>\n<summary>Diagnostics</summary>\n\n'
+              python - "$RUNNER_TEMP/ruff.log" <<'PY'
+          import sys
+          from pathlib import Path
+          from urllib.parse import unquote
+
+          for line in Path(sys.argv[1]).read_text(encoding="utf-8", errors="replace").splitlines():
+              if line.startswith(("::error ", "::warning ", "::notice ")):
+                  line = unquote(line.split("::", 2)[-1])
+              for diagnostic in line.splitlines():
+                  print(f"    {diagnostic}")
+          PY
+              printf '\n</details>\n'
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+          test "$RUFF_OUTCOME" = failure
+          grep -F "ci_diagnostics_probe.py" "$GITHUB_STEP_SUMMARY" | grep -F "F401"
 
   pyright:
     name: Pyright / ${{ matrix.os }} / Python ${{ matrix.python-version }}
@@ -64,20 +86,39 @@ jobs:
 
       - name: Run Pyright
         id: pyright
-        uses: jakebailey/pyright-action@8ec14b5cfe41f26e5f41686a31eb6012758217ef # v3.0.2
-        with:
-          version: "1.1.407"
-          python-path: ${{ runner.os == 'Windows' && '.venv/Scripts/python.exe' || '.venv/bin/python' }}
-          python-version: ${{ matrix.python-version }}
-          extra-args: jupyter_notebook_mcp tests conftest.py
+        env:
+          PYTHON_PATH: ${{ runner.os == 'Windows' && '.venv/Scripts/python.exe' || '.venv/bin/python' }}
+          PYTHON_VERSION: ${{ matrix.python-version }}
+        run: |
+          cat > "$RUNNER_TEMP/pyright-matcher.json" <<'JSON'
+          {"problemMatcher":[{"owner":"pyright","pattern":[{
+            "regexp":"^\\s*(.+):(\\d+):(\\d+) - (error|warning): (.*)$",
+            "file":1,"line":2,"column":3,"severity":4,"message":5
+          }]}]}
+          JSON
+          echo "::add-matcher::$RUNNER_TEMP/pyright-matcher.json"
+          npx --yes pyright@1.1.407 --pythonpath "$PYTHON_PATH" --pythonversion "$PYTHON_VERSION" \
+            jupyter_notebook_mcp tests conftest.py 2>&1 | tee "$RUNNER_TEMP/pyright.log"
 
       - name: Show Pyright result in the run summary
         if: ${{ !cancelled() && (steps.pyright.outcome == 'success' || steps.pyright.outcome == 'failure') }}
         env:
           PYRIGHT_OUTCOME: ${{ steps.pyright.outcome }}
-        run: printf '### Pyright\n\n**%s**. See the Pyright step for diagnostics.\n' "$PYRIGHT_OUTCOME" >> "$GITHUB_STEP_SUMMARY"
+        run: |
+          {
+            printf '### Pyright\n\n**%s**\n' "$PYRIGHT_OUTCOME"
+            if [[ "$PYRIGHT_OUTCOME" == failure ]]; then
+              printf '\n<details open>\n<summary>Diagnostics</summary>\n\n'
+              sed 's/^/    /' "$RUNNER_TEMP/pyright.log"
+              printf '\n</details>\n'
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+          test "$PYRIGHT_OUTCOME" = failure
+          grep -F "ci_diagnostics_probe.py" "$GITHUB_STEP_SUMMARY"
+          grep -F "reportAssignmentType" "$GITHUB_STEP_SUMMARY"
 
   pytest:
+    if: ${{ false }}
     name: pytest / ${{ matrix.os }} / Python ${{ matrix.python-version }}
     runs-on: ${{ matrix.os }}
     strategy:

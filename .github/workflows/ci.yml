@@ -27,34 +27,30 @@ jobs:
       - name: Run Ruff
         id: ruff
         shell: bash
-        run: uv run --locked ruff check --output-format=github 2>&1 | tee "$RUNNER_TEMP/ruff.log"
+        run: |
+          mkdir -p check-results
+          status=0
+          uv run --locked ruff check --output-format=junit --output-file check-results/ruff.xml || status=$?
+          if [[ "$status" -ne 0 ]]; then
+            uv run --locked ruff check --output-format=github || true
+          fi
+          exit "$status"
 
       - name: Show Ruff result in the run summary
         if: ${{ !cancelled() && (steps.ruff.outcome == 'success' || steps.ruff.outcome == 'failure') }}
-        env:
-          RUFF_OUTCOME: ${{ steps.ruff.outcome }}
+        uses: test-summary/action@31493c76ec9e7aa675f1585d3ed6f1da69269a86 # v2.6
+        with:
+          paths: check-results/ruff.xml
+          folded: true
+          output: check-results/ruff.md
+
+      - name: Verify rendered diagnostics in the summary
+        if: ${{ !cancelled() && steps.ruff.outcome == 'failure' }}
         shell: bash
         run: |
-          {
-            printf '### Ruff\n\n**%s**\n' "$RUFF_OUTCOME"
-            if [[ "$RUFF_OUTCOME" == failure ]]; then
-              printf '\n<details open>\n<summary>Diagnostics</summary>\n\n'
-              python - "$RUNNER_TEMP/ruff.log" <<'PY'
-          import sys
-          from pathlib import Path
-          from urllib.parse import unquote
-
-          for line in Path(sys.argv[1]).read_text(encoding="utf-8", errors="replace").splitlines():
-              if line.startswith(("::error ", "::warning ", "::notice ")):
-                  line = unquote(line.split("::", 2)[-1])
-              for diagnostic in line.splitlines():
-                  print(f"    {diagnostic}")
-          PY
-              printf '\n</details>\n'
-            fi
-          } >> "$GITHUB_STEP_SUMMARY"
-          test "$RUFF_OUTCOME" = failure
-          grep -F "ci_diagnostics_probe.py" "$GITHUB_STEP_SUMMARY" | grep -F "F401"
+          grep -F 'ci_diagnostics_probe' check-results/ruff.md
+          grep -F 'F401' check-results/ruff.md
+          cat check-results/ruff.md >> "$GITHUB_STEP_SUMMARY"
 
   pyright:
     name: Pyright / ${{ matrix.os }} / Python ${{ matrix.python-version }}
@@ -90,32 +86,27 @@ jobs:
           PYTHON_PATH: ${{ runner.os == 'Windows' && '.venv/Scripts/python.exe' || '.venv/bin/python' }}
           PYTHON_VERSION: ${{ matrix.python-version }}
         run: |
-          cat > "$RUNNER_TEMP/pyright-matcher.json" <<'JSON'
-          {"problemMatcher":[{"owner":"pyright","pattern":[{
-            "regexp":"^\\s*(.+):(\\d+):(\\d+) - (error|warning): (.*)$",
-            "file":1,"line":2,"column":3,"severity":4,"message":5
-          }]}]}
-          JSON
-          echo "::add-matcher::$RUNNER_TEMP/pyright-matcher.json"
-          npx --yes pyright@1.1.407 --pythonpath "$PYTHON_PATH" --pythonversion "$PYTHON_VERSION" \
-            jupyter_notebook_mcp tests conftest.py 2>&1 | tee "$RUNNER_TEMP/pyright.log"
+          mkdir -p check-results
+          status=0
+          npx --yes pyright@1.1.407 --pythonpath "$PYTHON_PATH" --pythonversion "$PYTHON_VERSION" --outputjson \
+            jupyter_notebook_mcp tests conftest.py > check-results/pyright.json 2> check-results/pyright.stderr || status=$?
+          python -X utf8 .github/pyright_report.py check-results "$status"
+          exit "$status"
 
       - name: Show Pyright result in the run summary
         if: ${{ !cancelled() && (steps.pyright.outcome == 'success' || steps.pyright.outcome == 'failure') }}
-        env:
-          PYRIGHT_OUTCOME: ${{ steps.pyright.outcome }}
+        uses: test-summary/action@31493c76ec9e7aa675f1585d3ed6f1da69269a86 # v2.6
+        with:
+          paths: check-results/pyright.xml
+          output: check-results/pyright.md
+
+      - name: Verify rendered diagnostics in the summary
+        if: ${{ !cancelled() && steps.pyright.outcome == 'failure' }}
+        shell: bash
         run: |
-          {
-            printf '### Pyright\n\n**%s**\n' "$PYRIGHT_OUTCOME"
-            if [[ "$PYRIGHT_OUTCOME" == failure ]]; then
-              printf '\n<details open>\n<summary>Diagnostics</summary>\n\n'
-              sed 's/^/    /' "$RUNNER_TEMP/pyright.log"
-              printf '\n</details>\n'
-            fi
-          } >> "$GITHUB_STEP_SUMMARY"
-          test "$PYRIGHT_OUTCOME" = failure
-          grep -F "ci_diagnostics_probe.py" "$GITHUB_STEP_SUMMARY"
-          grep -F "reportAssignmentType" "$GITHUB_STEP_SUMMARY"
+          grep -F 'ci_diagnostics_probe' check-results/pyright.md
+          grep -F 'reportAssignmentType' check-results/pyright.md
+          cat check-results/pyright.md >> "$GITHUB_STEP_SUMMARY"
 
   pytest:
     if: ${{ false }}
@@ -165,3 +156,17 @@ jobs:
         with:
           paths: test-results/pytest.xml
           folded: true
+
+  summary-v24:
+    name: Verify fallback Test Summary v2.4
+    runs-on: ubuntu-latest
+    steps:
+      - run: |
+          printf '%s\n' '<testsuite name="Probe" tests="1" failures="1"><testcase name="fallback"><failure>Fallback reporter diagnostic</failure></testcase></testsuite>' > probe.xml
+      - uses: test-summary/action@31493c76ec9e7aa675f1585d3ed6f1da69269a86 # v2.4
+        with:
+          paths: probe.xml
+          output: summary.md
+      - run: |
+          grep -F 'Fallback reporter diagnostic' summary.md
+          cat summary.md >> "$GITHUB_STEP_SUMMARY"

@@ -195,6 +195,11 @@ def cell_output_page(
     data: dict[str, object] = output.get("data", {})
     text_mime_types = textual_output_mime_types(data)
     if mime_type is not None and mime_type not in text_mime_types:
+        if output["output_type"] == "stream":
+            raise ValueError(
+                f"Output {output_index} is a {output['name']} stream. "
+                f"Omit mime_type to read its text (received {mime_type!r})."
+            )
         raise ValueError(f"Output {output_index} has no saved textual representation for {mime_type!r}")
     preview = _previewable_output(output, mime_type)
     cell_id = cell_identifier(cell)

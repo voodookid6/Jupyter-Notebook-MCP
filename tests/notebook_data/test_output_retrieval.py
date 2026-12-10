@@ -127,6 +127,24 @@ class NotebookOutputRetrievalTests(NotebookTestCase):
 
         self.assertEqual(self.path.read_bytes(), before)
 
+    async def test_read_cell_output_tells_callers_to_omit_mime_type_for_streams(self) -> None:
+        args = {"path": str(self.path), "index": 0, "output_index": 0}
+        async with Client(mcp) as client:
+            rejected = await client.call_tool(
+                "read_cell_output", {**args, "mime_type": "text/plain"}, raise_on_error=False,
+            )
+            self.assertTrue(rejected.is_error)
+            [error] = rejected.content
+            assert isinstance(error, TextContent)
+            self.assertIn(
+                "Output 0 is a stdout stream. Omit mime_type to read its text (received 'text/plain').",
+                error.text,
+            )
+
+            page = await client.call_tool("read_cell_output", args)
+            assert page.structured_content is not None
+            self.assertEqual(page.structured_content["output"]["text"], "1\n")
+
     async def test_output_pages_reconstruct_escaped_characters(self) -> None:
         text = 'quote " backslash \\ tab \t line \n control \x01\n' * 5
         write_notebook(self.path, output=text)

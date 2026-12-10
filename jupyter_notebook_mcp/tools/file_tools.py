@@ -265,7 +265,7 @@ async def read_cell_output(
         output_index: Original zero-based index in the cell's saved outputs. Check output_count before requesting an index.
         index: Zero-based cell position.
         cell_id: Cell ID.
-        mime_type: Exact representation from text_mime_types. Omit for the default preview.
+        mime_type: Exact representation from text_mime_types. Omit for streams or the default preview.
         output_hash: Hash returned by an earlier page of the same output and MIME type.
         offset: Zero-based text character position.
         length: Maximum text characters to return, if set.

@@ -983,7 +983,9 @@ class NotebookExecutionTests(NotebookTestCase):
         path_arg = {"path": str(self.path)}
         async with Client(mcp) as client:
             interrupted = await client.call_tool("interrupt_kernel", path_arg)
-            self.assertEqual(interrupted.structured_content, {"interrupted": False})
+            self.assertEqual(interrupted.structured_content, {
+                "interrupted": False, "hint": "There is no kernel session for this notebook.",
+            })
 
     async def test_interrupt_kernel_returns_false_when_cell_keeps_running(self) -> None:
         await self._assert_interrupt_kernel_returns_false_when_execution_continues(direct=False)
@@ -1033,7 +1035,9 @@ class NotebookExecutionTests(NotebookTestCase):
                     self.assertFalse(execution.done())
                 finally:
                     finished.touch()
-                self.assertEqual(interrupted.structured_content, {"interrupted": False})
+                self.assertEqual(interrupted.structured_content, {
+                    "interrupted": False, "hint": "The interrupt could not be confirmed within 5 seconds.",
+                })
                 result = await execution
                 assert result.structured_content is not None
                 self.assertFalse(result.structured_content["failed"])
@@ -1062,7 +1066,7 @@ class NotebookExecutionTests(NotebookTestCase):
 
             with patch.object(AsyncKernelManager, "interrupt_kernel", new_callable=AsyncMock) as interrupt:
                 idle = await client.call_tool("interrupt_kernel", {"path": str(self.path)})
-                self.assertEqual(idle.structured_content, {"interrupted": False})
+                self.assertEqual(idle.structured_content, {"interrupted": False, "hint": "The kernel is idle."})
                 interrupt.assert_not_awaited()
 
             started = self.directory / "interrupt-cell-started"

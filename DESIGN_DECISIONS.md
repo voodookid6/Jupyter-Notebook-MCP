@@ -52,7 +52,7 @@ The agent needs to know whether the execution it just performed used a fresh ker
 
 ### Interrupt semantics
 
-The tool returns `interrupted: true` when the running cell reports `KeyboardInterrupt` and the kernel reaches idle within five seconds of the request. It returns `false` when there is no running cell or when confirmation is unavailable. A cell that catches the interrupt can keep running or exit without reporting `KeyboardInterrupt`.
+The tool returns `interrupted: true` when the running cell reports `KeyboardInterrupt` and the kernel reaches idle within five seconds of the request. Every `interrupted: false` response includes a `hint` explaining why the tool could not send or confirm the interrupt. A cell that catches the interrupt can keep running or exit without reporting `KeyboardInterrupt`.
 
 Jupyter sends the interrupt using the kernelspec's `interrupt_mode`. If the cell finishes and the kernel reaches idle without a `KeyboardInterrupt` reply, the tool returns `interrupted: false` with a hint that the cause is unknown. The Jupyter protocol leaves the exception name to the kernel, and an idle message can also follow natural completion.
 

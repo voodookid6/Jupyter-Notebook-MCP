@@ -189,8 +189,12 @@ class KernelPool:
     async def interrupt(self, path: Path) -> InterruptedKernel:
         """Interrupt the running cell and wait for the kernel to confirm it stopped."""
         kernel = self._kernels.get(path)
-        if kernel is None or not kernel.busy or kernel.shutdown_task is not None:
-            return {"interrupted": False}
+        if kernel is None:
+            return {"interrupted": False, "hint": "There is no kernel session for this notebook."}
+        if kernel.shutdown_task is not None:
+            return {"interrupted": False, "hint": "The kernel is shutting down or awaiting shutdown cleanup."}
+        if not kernel.busy:
+            return {"interrupted": False, "hint": "The kernel is idle."}
         return await kernel.client.interrupt_cell(kernel.manager)
 
     async def close(self) -> None:

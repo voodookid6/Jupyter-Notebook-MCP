@@ -308,8 +308,8 @@ async def stop_kernel(ctx: Context, path: str) -> StoppedKernel:
 
 async def interrupt_kernel(ctx: Context, path: str) -> InterruptedKernel:
     """Interrupt the running cell. Wait up to five seconds for it to report
-    KeyboardInterrupt and for the kernel to reach idle. If the cell finishes
-    without confirming an interrupt, return interrupted=false with a hint.
+    KeyboardInterrupt and for the kernel to reach idle. Every interrupted=false
+    response includes a hint explaining why the interrupt could not be confirmed.
     """
     notebook_path = await _kernel_notebook_path(path)
     pool = _kernel_pool(ctx)

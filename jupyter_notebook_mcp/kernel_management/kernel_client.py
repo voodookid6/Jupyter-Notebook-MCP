@@ -86,24 +86,36 @@ class NotebookKernelClient(NBClientAdapter):
     async def interrupt_cell(self, manager: AsyncKernelManager) -> InterruptedKernel:
         executing = self._scratch_client or self
         reply = executing._cell_reply
-        if self._interrupt_pending or executing._cell_idle or reply is None or reply.done():
-            return {"interrupted": False}
+        if self._interrupt_pending:
+            return {"interrupted": False, "hint": "An interrupt request is already in progress."}
+        if executing._cell_idle or reply is None or reply.done():
+            return {"interrupted": False, "hint": "There is no active cell execution to interrupt."}
 
         self._interrupt_pending = True
         try:
             async with asyncio.timeout(_INTERRUPT_TIMEOUT_SECONDS):
-                if not await manager.is_alive() or reply.done() or executing._cell_idle:
-                    return {"interrupted": False}
+                if not await manager.is_alive():
+                    return {"interrupted": False, "hint": "The kernel has exited."}
+                if reply.done() or executing._cell_idle:
+                    return {"interrupted": False, "hint": "The cell was no longer active before the interrupt could be sent."}
                 await manager.interrupt_kernel()
                 # Timing out the interrupt must leave execution running.
                 await asyncio.wait((reply,))
         except TimeoutError:
-            return {"interrupted": False}
+            return {
+                "interrupted": False,
+                "hint": f"The interrupt could not be confirmed within {_INTERRUPT_TIMEOUT_SECONDS} seconds.",
+            }
         finally:
             self._interrupt_pending = False
 
-        if reply is not executing._cell_reply or not executing._cell_idle or reply.cancelled():
-            return {"interrupted": False}
+        if reply is not executing._cell_reply or reply.cancelled():
+            return {
+                "interrupted": False,
+                "hint": "Tracking of the original cell execution ended before the interrupt could be confirmed.",
+            }
+        if not executing._cell_idle:
+            return {"interrupted": False, "hint": "The kernel did not report that it became idle after the interrupt request."}
         content = reply.result()["content"]
         assert isinstance(content, dict)
         if content.get("status") == "error" and content.get("ename") == "KeyboardInterrupt":

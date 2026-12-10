@@ -240,12 +240,15 @@ def _content_hash(cell: NotebookNode) -> str:
     return urlsafe_b64encode(digest).decode("ascii").rstrip("=")
 
 
+_CELL_VERSION_MISMATCH = "Cell version mismatch. Call read_cell again and use the hash in content_hash_hint."
+
+
 def checked_cell_index(
     cells: Sequence[NotebookNode], index: int | None, cell_id: str | None, content_hash: str
 ) -> int:
     position = cell_index(cells, index, cell_id)
     if content_hash != _content_hash(cells[position]):
-        raise ValueError("Cell version mismatch. Call read_cell again and use the hash in content_hash_hint.")
+        raise ValueError(_CELL_VERSION_MISMATCH)
     return position
 
 
@@ -255,11 +258,19 @@ def checked_cells(
     if not targets:
         raise ValueError("Provide at least one cell target")
     selected: dict[int, NotebookNode] = {}
+    mismatched: dict[int, NotebookNode] = {}
     for target in targets:
-        position = checked_cell_index(cells, target.index, target.cell_id, target.content_hash)
+        position = cell_index(cells, target.index, target.cell_id)
+        if target.content_hash != _content_hash(cells[position]):
+            mismatched[position] = cells[position]
         if not allow_duplicates and position in selected:
             raise ValueError(f"Cell selected more than once: {position}")
         selected[position] = cells[position]
+    if mismatched:
+        failed_cells = "; ".join(
+            f"index={index}, cell_id={cell_identifier(cell)}" for index, cell in mismatched.items()
+        )
+        raise ValueError(f"{_CELL_VERSION_MISMATCH}\nFailed cells: {failed_cells}")
     return selected
 
 

@@ -805,6 +805,34 @@ class NotebookExecutionTests(NotebookTestCase):
             self.assertEqual(rerun["outputs"], [])
             self.assertEqual(update["outputs"], [])
 
+    async def test_execute_cells_reports_every_stale_content_hash(self) -> None:
+        write_notebook(self.path, source="first = 1")
+        async with Client(mcp) as client:
+            first = await call_cell(client, "read_cell", self.path, index=0)
+            middle = await call_tool_as(client, "add_cell", self.path, CellVersion, source="middle = 2")
+            last = await call_tool_as(client, "add_cell", self.path, CellVersion, source="last = 3")
+            before = self.path.read_bytes()
+
+            rejected = await client.call_tool("execute_cells", {
+                "path": str(self.path),
+                "targets": [
+                    {"cell_id": first.cell_id, "content_hash": "stale-first"},
+                    {"index": middle.index, "content_hash": middle.content_hash},
+                    {"index": last.index, "content_hash": "stale-last"},
+                ],
+            }, raise_on_error=False)
+
+            self.assertTrue(rejected.is_error)
+            [error] = rejected.content
+            assert isinstance(error, TextContent)
+            self.assertIn("Cell version mismatch", error.text)
+            self.assertIn(f"index={first.index}, cell_id={first.cell_id}", error.text)
+            self.assertIn(f"index={last.index}, cell_id={last.cell_id}", error.text)
+            self.assertNotIn(middle.cell_id, error.text)
+            self.assertEqual(self.path.read_bytes(), before)
+            stopped = await client.call_tool("stop_kernel", {"path": str(self.path)})
+            self.assertEqual(stopped.structured_content, {"stopped": False})
+
     async def test_execute_cells_continue_on_error_runs_later_targets_in_request_order(self) -> None:
         write_notebook(self.path, source="print(value)")
         async with Client(mcp) as client:

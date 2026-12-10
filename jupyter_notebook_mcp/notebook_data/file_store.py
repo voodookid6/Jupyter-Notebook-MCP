@@ -17,6 +17,7 @@ from weakref import WeakValueDictionary
 import nbformat
 from anyio.to_thread import run_sync
 from nbformat import NotebookNode
+from nbformat.reader import parse_json
 
 from .._async_utils import wait_for_task
 
@@ -86,11 +87,14 @@ def validate_notebook_path(path: Path) -> None:
         raise ValueError("Expected an .ipynb path")
 
 
-def _load_notebook(path: Path) -> tuple[NotebookNode, int]:
+def _read_notebook_contents(path: Path) -> tuple[str, int]:
     validate_notebook_path(path)
     with path.open(encoding="utf-8") as stream:
         original_mtime_ns = fstat(stream.fileno()).st_mtime_ns
-        contents = stream.read()
+        return stream.read(), original_mtime_ns
+
+
+def _parse_notebook(contents: str, path: Path) -> NotebookNode:
     notebook = notebook_format.reads(contents, notebook_format.NO_CONVERT)
     major_version: int = notebook["nbformat"]
     legacy = major_version < 4
@@ -100,7 +104,36 @@ def _load_notebook(path: Path) -> tuple[NotebookNode, int]:
             cell["id"] = uuid5(NAMESPACE_URL, f"{path.as_uri()}#{index}").hex
     minor_version: int = notebook["nbformat_minor"]
     notebook["nbformat_minor"] = max(minor_version, 5)
-    return notebook, original_mtime_ns
+    return notebook
+
+
+def _load_notebook(path: Path) -> tuple[NotebookNode, int]:
+    contents, original_mtime_ns = _read_notebook_contents(path)
+    return _parse_notebook(contents, path), original_mtime_ns
+
+
+def _load_markdown_sources(path: Path) -> tuple[int, list[tuple[int, str]]]:
+    contents, _ = _read_notebook_contents(path)
+    notebook = parse_json(contents)
+    if notebook.get("nbformat") != 4:
+        cells = notebook_cells(_parse_notebook(contents, path))
+    else:
+        # The overview only needs disk-format cell types and Markdown sources.
+        cells = notebook["cells"]
+
+    sources = []
+    for index, cell in enumerate(cells):
+        if cell["cell_type"] == "markdown":
+            source = cell["source"]
+            sources.append((index, "".join(source) if isinstance(source, list) else source))
+    return len(cells), sources
+
+
+async def read_markdown_sources(path: str) -> tuple[int, list[tuple[int, str]]]:
+    """Read a snapshot of the Markdown sources and the total cell count."""
+    notebook_path = await run_sync(Path(path).resolve)
+    async with notebook_lock(notebook_path):
+        return await run_sync(_load_markdown_sources, notebook_path)
 
 
 def _save_notebook(path: Path, notebook: NotebookNode, original_mtime_ns: int | None) -> None:

@@ -1,3 +1,4 @@
+import re
 from base64 import b64decode, b64encode
 from dataclasses import dataclass, field
 from difflib import unified_diff
@@ -7,9 +8,11 @@ from types import MappingProxyType
 from typing import Literal
 from urllib.parse import quote
 
+from anyio.to_thread import run_sync
 from fastmcp.exceptions import ToolError
 from fastmcp.tools import ToolResult
 from markdown_it import MarkdownIt
+from markdown_it.rules_core import StateCore
 from mcp.types import AudioContent, ImageContent, TextContent
 from nbformat import NotebookNode
 
@@ -27,6 +30,7 @@ from ..notebook_data.file_store import (
     create_notebook_file,
     notebook_format,
     open_cells,
+    read_markdown_sources,
 )
 from ..notebook_data.output_formatting import (
     DEFAULT_MAX_OUTPUT_CHARS,
@@ -40,7 +44,7 @@ from ..notebook_data.output_formatting import (
 )
 
 CELL_URI_TEMPLATE = "notebook://notebooks/{path}/cells/{cell_id}"
-_markdown = MarkdownIt("commonmark")
+_LEADING_ATX_HEADING = re.compile(r" {0,3}#{1,6}(?=[ \t\r\n]|$)[^\r\n]*")
 
 _CELL_CONSTRUCTORS = MappingProxyType({
     "code": notebook_format.v4.new_code_cell,
@@ -121,30 +125,44 @@ async def create_notebook(path: str) -> CreatedNotebook:
     return CreatedNotebook(str(notebook_path))
 
 
+def _keep_first_heading(state: StateCore) -> None:
+    # Block parsing collects link references from the whole cell. Only the
+    # selected heading needs inline parsing with those references.
+    for position, token in enumerate(state.tokens):
+        if token.type == "heading_open" and token.level == 0:
+            state.tokens = state.tokens[position:position + 3]
+            return
+    state.tokens.clear()
+
+
+_heading_markdown = MarkdownIt("commonmark")
+_heading_markdown.core.ruler.after("block", "keep_first_heading", _keep_first_heading)
+
+
+def _build_notebook_overview(cell_count: int, sources: list[tuple[int, str]]) -> NotebookOverview:
+    description = sources[0][1] if sources and sources[0][0] == 0 else None
+    headings: list[NotebookHeading] = []
+    for index, source in sources:
+        leading_heading = _LEADING_ATX_HEADING.match(source)
+        if leading_heading is not None and "[" not in leading_heading[0]:
+            # This heading occupies one line and cannot use later link definitions.
+            source = leading_heading[0]
+        tokens = _heading_markdown.parse(source)
+        if tokens:
+            heading, inline, _ = tokens
+            title = "".join(
+                " " if part.type in {"softbreak", "hardbreak"} else part.content
+                for part in inline.children or []
+                if part.type in {"text", "code_inline", "image", "softbreak", "hardbreak"}
+            ).strip()
+            headings.append(NotebookHeading(index, int(heading.tag[1:]), title))
+    return NotebookOverview(cell_count, headings, description)
+
+
 async def notebook_overview(path: str) -> NotebookOverview:
     """Return the cell count and first top-level heading per Markdown cell in notebook order."""
-    async with open_cells(path) as (_, cells):
-        description = None
-        headings: list[NotebookHeading] = []
-        for index, cell in enumerate(cells):
-            if cell["cell_type"] != "markdown":
-                continue
-            source = cell_source(cell)
-            if index == 0:
-                description = source
-            tokens = _markdown.parse(source)
-            for position, token in enumerate(tokens):
-                if token.type != "heading_open" or token.level != 0:
-                    continue
-                inline = tokens[position + 1]
-                title = "".join(
-                    " " if part.type in {"softbreak", "hardbreak"} else part.content
-                    for part in inline.children or []
-                    if part.type in {"text", "code_inline", "image", "softbreak", "hardbreak"}
-                ).strip()
-                headings.append(NotebookHeading(index, int(token.tag[1:]), title))
-                break
-        return NotebookOverview(len(cells), headings, description)
+    cell_count, sources = await read_markdown_sources(path)
+    return await run_sync(_build_notebook_overview, cell_count, sources)
 
 
 def _read_cell_result(

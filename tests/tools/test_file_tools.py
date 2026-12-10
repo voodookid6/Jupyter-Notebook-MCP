@@ -90,6 +90,54 @@ class NotebookFileToolTests(NotebookTestCase):
             })
             self.assertEqual(self.path.read_bytes(), before)
 
+    async def test_notebook_overview_handles_disk_sources_and_forward_link_references(self) -> None:
+        first_source = ["  ## `Setup` &amp; Details ###\r\n", "\r\nDescription."]
+        self.path.write_text(json.dumps({
+            "nbformat": 4, "nbformat_minor": 4, "metadata": {},
+            "cells": [
+                {"cell_type": "markdown", "metadata": {}, "source": first_source},
+                {"cell_type": "markdown", "metadata": {}, "source": "# [Guide][ref]\n\n[ref]: https://example.test"},
+                {
+                    "cell_type": "markdown", "metadata": {},
+                    "source": "    # Code\n\n> # Quoted\n\nReal\nheading\n-------\n\n# Later",
+                },
+            ],
+        }), encoding="utf-8")
+        before = self.path.read_bytes()
+
+        async with Client(mcp) as client:
+            result = await client.call_tool("notebook_overview", {"path": str(self.path)})
+
+        self.assertEqual(result.structured_content, {
+            "cell_count": 3,
+            "headings": [
+                {"index": 0, "level": 2, "title": "Setup & Details"},
+                {"index": 1, "level": 1, "title": "Guide"},
+                {"index": 2, "level": 2, "title": "Real heading"},
+            ],
+            "description": "".join(first_source),
+        })
+        self.assertEqual(self.path.read_bytes(), before)
+
+    async def test_notebook_overview_converts_legacy_heading_cells(self) -> None:
+        self.path.write_text(json.dumps({
+            "nbformat": 3, "nbformat_minor": 0, "metadata": {},
+            "worksheets": [{"metadata": {}, "cells": [
+                {"cell_type": "heading", "level": 2, "source": ["Old title"], "metadata": {}},
+            ]}],
+        }), encoding="utf-8")
+        before = self.path.read_bytes()
+
+        async with Client(mcp) as client:
+            result = await client.call_tool("notebook_overview", {"path": str(self.path)})
+
+        self.assertEqual(result.structured_content, {
+            "cell_count": 1,
+            "headings": [{"index": 0, "level": 2, "title": "Old title"}],
+            "description": "## Old title",
+        })
+        self.assertEqual(self.path.read_bytes(), before)
+
     async def test_read_by_index_and_id_with_optional_outputs(self) -> None:
         before = self.path.read_bytes()
         async with Client(mcp) as client:
